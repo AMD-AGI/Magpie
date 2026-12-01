@@ -1,8 +1,6 @@
 import pytest
 
-# What TraceLens's ``tracelens_patch launch`` typically returns for a prepared
-# runtime. Tests that exercise the launch call itself opt out with
-# ``@pytest.mark.real_tracelens_launch``.
+# Opt out with ``@pytest.mark.real_tracelens_launch``.
 TRACELENS_LAYERS = {
     "sglang": {
         "args": ["--enable-profile-cuda-graph"],

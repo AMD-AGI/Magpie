@@ -182,15 +182,11 @@ class TraceLensConfig:
         analysis_stages: Inference stages to analyze. Accepts "all" or any
             combination of "prefilldecode"/"mixed", "decode", and "prefill".
         cli_timeout_seconds: Timeout for each TraceLens CLI postprocess command.
-        auto_patch_runtime: Derive a TraceLens-ready Docker image by running
-            TraceLens's ``tracelens_patch prepare`` in the serving image.
-            TraceLens decides what each framework version needs.
-        tracelens_repo_path: Path to a TraceLens source checkout. Defaults to
-            $TRACELENS_REPO_PATH, then a cached clone at ``tracelens_ref``.
-        tracelens_ref: Branch, tag or commit of TraceLens to use when Magpie
-            manages the cached clone (default: main).
-        require_ready: Fail before the server starts when TraceLens reports
-            that this runtime cannot produce the detail it needs.
+        auto_patch_runtime: Build a TraceLens-ready image with tracelens_patch.
+        tracelens_repo_path: TraceLens checkout (default: $TRACELENS_REPO_PATH,
+            then a cached clone).
+        tracelens_ref: TraceLens ref for the cached clone (default: main).
+        require_ready: Fail when TraceLens reports the runtime is not ready.
         extension_wheel_path: Optional local TraceLens extension wheel to install
             as a final layer on the TraceLens-ready runtime image.
         runtime_patch_image_tag: Optional Docker tag for the derived image.

@@ -43,7 +43,7 @@ CLI_SPLIT_TRACE = "TraceLens_split_trace"
 CLI_INFERENCE_REPORT = "TraceLens_generate_perf_report_pytorch_inference"
 SGLANG_GRAPH_CAPTURE_DIR = "graph_capture_profile"
 TRACELENS_LAUNCH_TIMEOUT_SECONDS = 300
-# Capture-window and output keys Magpie sets; a TraceLens layer never overrides them.
+# A TraceLens layer never overrides these.
 VLLM_PROFILER_CONFIG_OWNED = {
     "profiler",
     "torch_profiler_dir",
@@ -471,11 +471,7 @@ class TraceLensInferencePipeline:
     def _tracelens_launch(
         self, workspace: Path, runtime: Optional[Dict[str, Any]]
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """Ask TraceLens what this runtime's launch needs for a detailed trace.
-
-        Also returns the environment the server inherits (host or image), so
-        path entries can be prepended to what the server would otherwise see.
-        """
+        """Return TraceLens's launch result and the environment the server inherits."""
         framework = self.config.framework
         extra_key = f"EXTRA_{framework.upper()}_ARGS"
         server_args = shlex.split(str(self.config.envs.get(extra_key, "") or ""))
@@ -842,7 +838,6 @@ class TraceLensInferencePipeline:
         result: Dict[str, Any],
         workspace: Path,
     ) -> None:
-        # The benchmark container mounts the workspace at /workspace.
         trace_dir = (
             workspace / "torch_trace" if self.config.is_local else Path("/workspace/torch_trace")
         )
@@ -916,7 +911,6 @@ class TraceLensInferencePipeline:
             for name, value in sorted((profile_request or {}).items())
         )
         steady_repl = fields + window % (delay_iters, max_iters)
-        # Any earlier run's fields, whatever TraceLens asked for then.
         earlier = r'(?:"\w+": [^,{}]+, )*' + re.escape(window) % (r"\d+", r"\d+")
         self._recover_interrupted_patch(path, result, common_anchor, earlier)
         text = path.read_text(encoding="utf-8")

@@ -10,8 +10,6 @@ import pytest
 
 from Magpie.modes.benchmark import agentx_profile_capabilities as capabilities
 
-# Stands in for TraceLens's tracelens_patch: records how it was run and
-# answers like ``launch`` does, ready when the framework is importable.
 STUB_TOOL = r"""
 import importlib.util, json, os, sys, time
 args = sys.argv[1:]

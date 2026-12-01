@@ -5,14 +5,6 @@
 ###############################################################################
 """Run TraceLens's ``tracelens_patch`` and merge its launch layer.
 
-TraceLens decides what detail a trace needs for the installed framework and
-returns it as a launch layer: server ``args``, ``env``, ``env_prepend`` path
-entries, vLLM ``profiler_config`` fields, ``profiler_config_dirs`` (fields
-that take a directory, named relative to the trace directory) and
-``profile_request`` fields. Magpie merges the layer without reading framework
-versions: the user's own settings and Magpie's capture-window and output keys
-always win.
-
 Standard library only: AgentX imports this module inside the serving image.
 """
 
@@ -209,11 +201,7 @@ def merge_env(env: dict[str, Any], layer: dict[str, Any]) -> list[str]:
 def prepend_env(
     env: dict[str, Any], layer: dict[str, Any], base: dict[str, str] | None = None
 ) -> None:
-    """Put layer path entries first, ahead of the value the server would see.
-
-    ``base`` is the environment the server inherits (the image's or the
-    host's) and is used for a variable ``env`` does not set itself.
-    """
+    """Put layer path entries first; ``base`` is the environment the server inherits."""
     for name, entries in layer["env_prepend"].items():
         current = env[name] if name in env else (base or {}).get(name, "")
         rest = [part for part in str(current or "").split(os.pathsep) if part]

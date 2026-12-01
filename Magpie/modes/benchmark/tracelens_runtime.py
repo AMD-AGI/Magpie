@@ -3,15 +3,7 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""
-TraceLens-ready benchmark runtime image preparation.
-
-TraceLens decides what a serving framework needs before it is profiled:
-which patch set (if any) for the installed version, tools such as the kernel
-shape tool, and image fix-ups. Magpie runs TraceLens's ``tracelens_patch
-prepare`` in one generic Docker build and caches the result by base image,
-TraceLens commit and framework. Magpie never inspects framework versions.
-"""
+"""TraceLens-ready runtime images, built by TraceLens's ``tracelens_patch prepare``."""
 
 from __future__ import annotations
 
@@ -37,7 +29,6 @@ logger = logging.getLogger(__name__)
 TRACELENS_REPO_URL = "https://github.com/AMD-AGI/TraceLens.git"
 TRACELENS_GIT_TIMEOUT_SECONDS = 300
 TRACELENS_IMAGE_TOOL = "/opt/tracelens/tracelens_patch"
-# Cached clones already synced by this process, so one run fetches once.
 _SYNCED: Dict[tuple, "TraceLensCheckout"] = {}
 
 TRACELENS_RUNTIME_DOCKERFILE = f"""\
@@ -173,11 +164,7 @@ def resolve_tracelens_checkout(
     configured_path: Optional[str] = None,
     ref: str = "main",
 ) -> TraceLensCheckout:
-    """Find the TraceLens checkout whose ``tracelens_patch`` Magpie runs.
-
-    An explicit path (config, then $TRACELENS_REPO_PATH / $TRACELENS_PATH) is
-    used as is. Otherwise Magpie keeps a cached clone at ``ref``.
-    """
+    """An explicit or $TRACELENS_REPO_PATH checkout, else a cached clone at ``ref``."""
     candidates = [Path(configured_path).expanduser()] if configured_path else []
     for env_key in ("TRACELENS_REPO_PATH", "TRACELENS_PATH"):
         if os.environ.get(env_key):
@@ -436,13 +423,7 @@ def prepare_tracelens_runtime_image(
     config: BenchmarkConfig,
     base_image: str,
 ) -> Dict[str, Any]:
-    """
-    Ensure the Docker runtime image is TraceLens-ready when requested.
-
-    Returns a serializable metadata dict. The caller should use the returned
-    ``image`` value for the benchmark Docker run; ``tracelens_tool`` is the
-    checkout's ``tracelens_patch`` for the launch step.
-    """
+    """Ensure the Docker runtime image is TraceLens-ready when requested."""
     tl_config = config.profiler.tracelens
     result: Dict[str, Any] = {
         "enabled": bool(

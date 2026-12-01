@@ -92,11 +92,7 @@ def profile_server_spec(
     tracelens: dict[str, Any] | None = None,
     launch_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bind framework instrumentation and its output directory into launch evidence.
-
-    ``tracelens`` is TraceLens's launch result for this runtime. Its layer is
-    merged as is; Magpie's output directory and capture window always win.
-    """
+    """Bind framework instrumentation and its output directory into launch evidence."""
     if not isinstance(capture_id, str) or not re.fullmatch(r"[0-9a-f]{32}", capture_id):
         raise ValueError("AgentX profiler requires a unique capture id")
     if type(settings.get("num_steps")) is not int or settings["num_steps"] <= 0:

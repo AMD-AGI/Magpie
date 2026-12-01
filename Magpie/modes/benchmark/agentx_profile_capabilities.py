@@ -4,9 +4,7 @@
 ###############################################################################
 """Ask TraceLens what a profiled launch needs, using the server's interpreter.
 
-TraceLens's ``tracelens_patch`` reads the framework that this interpreter
-would import, so it must run with the server's Python, never Magpie's. This
-module uses only the standard library: it runs inside the serving image.
+Standard library only: it runs inside the serving image.
 """
 
 from __future__ import annotations
@@ -94,7 +92,7 @@ def _python_prefix(
             index += 2
             continue
         if re.fullmatch(r"-[bBdEHiIOPqRsSuv]+", arg) or arg.startswith(("-W", "-X")):
-            # -i would leave the tool at an interactive prompt. Imports are unchanged.
+            # -i would leave the tool at an interactive prompt.
             retained = arg.replace("i", "") if not arg.startswith(("-W", "-X")) else arg
             if retained != "-":
                 prefix.append(retained)
@@ -112,12 +110,7 @@ def tracelens_launch(
     timeout: float,
     tracelens: dict[str, Any],
 ) -> dict[str, Any]:
-    """Run TraceLens's launch for the resolved server argv in its runtime.
-
-    ``tracelens`` names the ``tool`` directory, the ``receipt`` and, for a
-    runtime Magpie prepares itself, ``prepare: true`` with a ``site`` for the
-    patched copy. Never substitutes the Magpie interpreter.
-    """
+    """Run TraceLens's launch with the server's interpreter, never Magpie's."""
     if framework not in {"sglang", "vllm"}:
         raise ValueError("AgentX detailed profiling supports SGLang and vLLM")
     if (
@@ -143,7 +136,6 @@ def tracelens_launch(
         ) from exc
     tool_env = dict(env)
     if script_directory:
-        # The server script's directory is first on its sys.path.
         tool_env["PYTHONPATH"] = os.pathsep.join(
             part for part in (script_directory, env.get("PYTHONPATH", "")) if part
         )
