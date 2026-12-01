@@ -573,9 +573,7 @@ def capture_profile(
         else:
             import tracelens_layer
         if settings.get("tracelens") is None:
-            raise ValueError(
-                "AgentX detailed annotations need TraceLens's launch layer"
-            )
+            raise ValueError("AgentX detailed annotations need TraceLens capabilities")
         tracelens = tracelens_layer.validate_result(settings["tracelens"])
     phase_timeout = _positive_seconds(phase_timeout_seconds, "phase_timeout_seconds")
     capture_timeout = _positive_seconds(

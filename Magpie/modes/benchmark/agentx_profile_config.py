@@ -102,7 +102,7 @@ def profile_server_spec(
         raise ValueError("AgentX profiler detailed_annotations must be a boolean")
     if tracelens is not None:
         if not annotations:
-            raise ValueError("Unexpected AgentX TraceLens launch layer")
+            raise ValueError("Unexpected AgentX TraceLens capabilities")
         if __package__:
             from . import tracelens_layer
             from .agentx_launch import apply_launch_args

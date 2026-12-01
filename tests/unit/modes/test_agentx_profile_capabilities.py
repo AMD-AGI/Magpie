@@ -1,4 +1,4 @@
-"""TraceLens's launch runs with the server's interpreter, never Magpie's."""
+"""TraceLens's tracelens_patch runs with the server's interpreter, never Magpie's."""
 
 import json
 import os
@@ -25,15 +25,23 @@ with open(os.environ["STUB_LOG"], "a") as log:
         "command": command, "argv": args, "executable": sys.executable,
         "no_site": sys.flags.no_site, "found": found,
     }) + "\n")
-if command == "prepare":
-    print(json.dumps({"schema": 1, "summary": "prepared"}))
-    sys.exit(0)
+available = {
+    "graph_capture_trace": {"source": "patch",
+                            "server_args": ["--enable-profile-cuda-graph"]},
+    "with_stack": {"source": "upstream", "env": {"A": "1"},
+                   "env_prepend": {"PYTHONPATH": ["/tool"]}},
+}
+unavailable = {}
+if found:
+    available["detailed_annotations"] = {"source": "patch",
+                                         "profile_request": {"x": True}}
+else:
+    unavailable["detailed_annotations"] = "missing"
+kind = "receipt" if command == "apply" else "detect"
 print(json.dumps({
-    "schema": 1, "kind": "tracelens_patch.launch", "ready": found,
-    "summary": f"{framework}: stub", "degraded": [] if found else ["missing"],
-    "layer": {"args": ["--enable-profile-cuda-graph"], "env": {"A": "1"},
-              "env_prepend": {"PYTHONPATH": ["/tool"]}, "profiler_config": {},
-              "profiler_config_dirs": {}, "profile_request": {"x": True}},
+    "schema": 1, "kind": f"tracelens_patch.{kind}", "summary": f"{framework}: stub",
+    "patch": {"status": "applied" if command == "apply" else "not_applied"},
+    "available": available, "unavailable": unavailable,
 }))
 """
 
@@ -68,9 +76,9 @@ def _environment(root, **extra):
     }
 
 
-def _launch(root, framework="vllm", argv=None, env=None, timeout=5, **tracelens):
+def _select(root, framework="vllm", argv=None, env=None, timeout=5, **tracelens):
     tracelens.setdefault("tool", str(root / "tracelens_patch"))
-    return capabilities.tracelens_launch(
+    return capabilities.tracelens_capabilities(
         framework,
         argv or [sys.executable, "-S", "-m", framework],
         env or _environment(root),
@@ -80,42 +88,67 @@ def _launch(root, framework="vllm", argv=None, env=None, timeout=5, **tracelens)
     )
 
 
-def test_launch_returns_validated_layer_and_passes_server_args(tmp_path):
+def test_detect_selects_the_requested_capabilities(tmp_path):
     _tool(tmp_path)
     _package(tmp_path, "sglang")
-    result = _launch(
+    result = _select(
         tmp_path,
         "sglang",
         [sys.executable, "-m", "sglang.launch_server", "--disable-cuda-graph"],
-        receipt="/opt/tracelens/receipt.json",
+        capabilities=["detailed_annotations", "with_stack"],
     )
     assert result["ready"] is True
-    assert result["layer"]["args"] == ["--enable-profile-cuda-graph"]
+    assert result["enabled"] == ["detailed_annotations", "with_stack"]
+    assert result["layer"]["args"] == []
     assert result["layer"]["env_prepend"] == {"PYTHONPATH": ["/tool"]}
+    assert result["layer"]["profile_request"] == {"x": True}
     [record] = _log(tmp_path)
-    assert record["command"] == "launch"
-    assert record["argv"][-3:] == ["-m", "sglang.launch_server", "--disable-cuda-graph"]
-    assert (
-        record["argv"][record["argv"].index("--receipt") + 1]
-        == "/opt/tracelens/receipt.json"
-    )
+    assert record["command"] == "detect"
+    assert record["argv"] == ["detect", "--framework", "sglang"]
 
 
-def test_local_runtime_prepares_a_copy_before_launch(tmp_path):
+def test_missing_requested_capability_is_reported(tmp_path):
+    _tool(tmp_path)
+    result = _select(tmp_path, env=_environment(tmp_path, PYTHONPATH=""))
+    assert result["ready"] is False
+    assert result["unavailable"] == {"detailed_annotations": "missing"}
+    assert result["layer"]["args"] == ["--enable-profile-cuda-graph"]
+
+
+def test_local_runtime_applies_a_copy(tmp_path):
     _tool(tmp_path)
     _package(tmp_path, "vllm")
-    _launch(
+    result = _select(
         tmp_path,
         receipt=str(tmp_path / "r.json"),
         site=str(tmp_path / "site"),
         prepare=True,
     )
-    prepare, launch = _log(tmp_path)
-    assert prepare["command"] == "prepare" and launch["command"] == "launch"
-    assert prepare["argv"][prepare["argv"].index("--mode") + 1] == "copy"
-    assert prepare["argv"][prepare["argv"].index("--site") + 1] == str(
-        tmp_path / "site"
+    [apply] = _log(tmp_path)
+    assert apply["command"] == "apply"
+    assert apply["argv"][apply["argv"].index("--mode") + 1] == "copy"
+    assert apply["argv"][apply["argv"].index("--site") + 1] == str(tmp_path / "site")
+    assert result["patch_status"] == "applied"
+
+
+def test_an_existing_receipt_is_read_without_running_the_tool(tmp_path):
+    _tool(tmp_path)
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "kind": "tracelens_patch.receipt",
+                "summary": "image",
+                "patch": {"status": "applied"},
+                "available": {"with_stack": {"env": {"B": "1"}}},
+                "unavailable": {},
+            }
+        )
     )
+    result = _select(tmp_path, receipt=str(receipt), capabilities=["with_stack"])
+    assert result["layer"]["env"] == {"B": "1"}
+    assert _log(tmp_path) == []
 
 
 @pytest.mark.parametrize("kind", ["absolute", "env", "env_split"])
@@ -135,7 +168,7 @@ def test_console_script_selects_its_shebang_python(tmp_path, kind):
     script.write_text(shebang + "\nraise RuntimeError('server must not be executed')\n")
     script.chmod(0o755)
     env = {**_environment(tmp_path), "PATH": "bin"}
-    assert _launch(tmp_path, argv=["vllm", "serve", "model"], env=env)["ready"] is True
+    assert _select(tmp_path, argv=["vllm", "serve", "model"], env=env)["ready"] is True
     [record] = _log(tmp_path)
     assert record["executable"] == str(interpreter)
     assert record["no_site"] == (kind != "env")
@@ -151,7 +184,7 @@ def test_console_script_import_path_matches_server(tmp_path):
     )
     script.chmod(0o755)
     env = _environment(tmp_path, PYTHONPATH="")
-    assert _launch(tmp_path, argv=[str(script)], env=env)["ready"] is True
+    assert _select(tmp_path, argv=[str(script)], env=env)["ready"] is True
 
 
 def test_python_script_preserves_startup_options_and_import_path(tmp_path):
@@ -160,7 +193,7 @@ def test_python_script_preserves_startup_options_and_import_path(tmp_path):
     _package(script_root, "vllm")
     script = script_root / "serve.py"
     script.write_text("raise RuntimeError('must not execute')\n")
-    result = _launch(
+    result = _select(
         tmp_path,
         argv=[sys.executable, "-S", "-W", "ignore", str(script), "--model", "x"],
         env=_environment(tmp_path, PYTHONPATH=""),
@@ -168,7 +201,7 @@ def test_python_script_preserves_startup_options_and_import_path(tmp_path):
     assert result["ready"] is True
     [record] = _log(tmp_path)
     assert record["no_site"] == 1
-    assert record["argv"][-3:] == [str(script), "--model", "x"]
+    assert record["argv"] == ["detect", "--framework", "vllm"]
 
 
 def test_missing_shebang_interpreter_never_falls_back_to_host(tmp_path):
@@ -177,7 +210,7 @@ def test_missing_shebang_interpreter_never_falls_back_to_host(tmp_path):
     script.write_text("#!/missing/runtime/python3\n")
     script.chmod(0o755)
     with pytest.raises(RuntimeError, match="/missing/runtime/python3"):
-        _launch(tmp_path, argv=[str(script)])
+        _select(tmp_path, argv=[str(script)])
     assert _log(tmp_path) == []
 
 
@@ -187,12 +220,12 @@ def test_non_python_shebang_is_rejected(tmp_path):
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
     with pytest.raises(RuntimeError, match="Unsupported server Python shebang"):
-        _launch(tmp_path, argv=[str(script)])
+        _select(tmp_path, argv=[str(script)])
 
 
 def test_missing_tool_is_explicit(tmp_path):
     with pytest.raises(RuntimeError, match="tracelens_patch"):
-        _launch(tmp_path, tool=str(tmp_path / "absent"))
+        _select(tmp_path, tool=str(tmp_path / "absent"))
 
 
 @pytest.mark.parametrize(
@@ -214,7 +247,7 @@ def test_missing_tool_is_explicit(tmp_path):
 def test_tool_failures_name_the_interpreter(tmp_path, extra, expected):
     _tool(tmp_path)
     with pytest.raises(RuntimeError) as error:
-        _launch(tmp_path, env=_environment(tmp_path, **extra), timeout=0.5)
+        _select(tmp_path, env=_environment(tmp_path, **extra), timeout=0.5)
     assert expected in str(error.value)
     assert sys.executable in str(error.value)
 

@@ -792,14 +792,14 @@ def _execute_local(request: dict[str, Any]) -> dict[str, Any]:
         if (request.get("profile") or {}).get("detailed_annotations"):
             if __package__:
                 from . import tracelens_layer
-                from .agentx_profile_capabilities import tracelens_launch
+                from .agentx_profile_capabilities import tracelens_capabilities
             else:
                 import tracelens_layer
-                from agentx_profile_capabilities import tracelens_launch
+                from agentx_profile_capabilities import tracelens_capabilities
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("AgentX TraceLens launch exceeded startup deadline")
-            tracelens = tracelens_launch(
+                raise TimeoutError("AgentX TraceLens step exceeded startup deadline")
+            tracelens = tracelens_capabilities(
                 spec["framework"],
                 argv,
                 server_env,
@@ -807,10 +807,12 @@ def _execute_local(request: dict[str, Any]) -> dict[str, Any]:
                 remaining,
                 request.get("tracelens") or {},
             )
-            (workspace / "tracelens_launch.json").write_text(
+            (workspace / "tracelens_capabilities.json").write_text(
                 json.dumps(tracelens, indent=2) + "\n", encoding="utf-8"
             )
-            tracelens_layer.require_ready(tracelens, "AgentX detailed annotations")
+            tracelens_layer.require(
+                tracelens, ["detailed_annotations"], "AgentX detailed annotations"
+            )
             spec = profile_server_spec(
                 _validate_spec(request.get("base_server_spec")),
                 request["profile"],
@@ -1040,7 +1042,14 @@ def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
     checkout = resolve_tracelens_checkout(
         tl_config.tracelens_repo_path, tl_config.tracelens_ref
     )
-    request = {"tool": str(checkout.tool.resolve()), "commit": checkout.commit}
+    capabilities = list(tl_config.capabilities)
+    if "detailed_annotations" not in capabilities:
+        capabilities.append("detailed_annotations")
+    request = {
+        "tool": str(checkout.tool.resolve()),
+        "commit": checkout.commit,
+        "capabilities": capabilities,
+    }
     if config.run_mode == "docker":
         request["receipt"] = IMAGE_RECEIPT
     else:

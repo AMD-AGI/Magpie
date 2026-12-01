@@ -391,15 +391,14 @@ def test_invalid_first_capture_window_fails_before_server_start(
 STUB_TRACELENS = r"""
 import json, sys
 from pathlib import Path
-command = sys.argv[1]
-if command == "prepare":
-    print(json.dumps({"schema": 1, "summary": "prepared"}))
-else:
-    print(json.dumps({
-        "schema": 1, "kind": "tracelens_patch.launch", "ready": True,
-        "summary": "stub", "degraded": [], "patch_status": "applied",
-        "layer": json.loads((Path(__file__).parent / "layer.json").read_text()),
-    }))
+kind = "receipt" if sys.argv[1] == "apply" else "detect"
+layer = json.loads((Path(__file__).parent / "layer.json").read_text())
+layer["server_args"] = layer.pop("args", [])
+print(json.dumps({
+    "schema": 1, "kind": f"tracelens_patch.{kind}", "summary": "stub",
+    "patch": {"status": "applied"},
+    "available": {"detailed_annotations": layer}, "unavailable": {},
+}))
 """
 
 ENHANCED_LAYERS = {

@@ -3,7 +3,7 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Run TraceLens's ``tracelens_patch`` and merge its launch layer.
+"""Run TraceLens's ``tracelens_patch`` and merge the capabilities Magpie selects.
 
 Standard library only: AgentX imports this module inside the serving image.
 """
@@ -20,6 +20,15 @@ SCHEMA = 1
 TOOL_DIR_NAME = "tracelens_patch"
 IMAGE_RECEIPT = "/opt/tracelens/receipt.json"
 CONTAINER_TOOL = f"/opt/tracelens/tool/{TOOL_DIR_NAME}"
+DEFAULT_CAPABILITIES = (
+    "detailed_annotations",
+    "graph_capture_trace",
+    "record_shapes",
+    "with_stack",
+    "kernel_shapes",
+    "trace_markers",
+)
+_OUTPUT_KINDS = ("tracelens_patch.receipt", "tracelens_patch.detect")
 
 _LAYER_KEYS = {
     "args": list,
@@ -74,48 +83,87 @@ def run_tool(
     return out
 
 
-def prepare_command(
+def apply_command(
     tool: str, framework: str, mode: str, receipt: str, site: str | None = None
 ) -> list[str]:
-    command = [tool, "prepare", "--framework", framework, "--mode", mode]
+    command = [tool, "apply", "--framework", framework, "--mode", mode]
     if site:
         command += ["--site", site]
     return command + ["--receipt", receipt]
 
 
-def launch_command(
-    tool: str,
-    framework: str,
-    server_args: Iterable[str],
-    receipt: str | None = None,
-    site: str | None = None,
-) -> list[str]:
-    command = [tool, "launch", "--framework", framework]
-    if receipt:
-        command += ["--receipt", receipt]
-    if site:
-        command += ["--site", site]
-    return command + ["--", *server_args]
+def detect_command(tool: str, framework: str) -> list[str]:
+    return [tool, "detect", "--framework", framework]
 
 
 def _strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-def validate_launch(out: Any) -> dict[str, Any]:
-    """Check ``launch`` output and return the fields Magpie keeps."""
-    if not isinstance(out, dict) or out.get("kind") != "tracelens_patch.launch":
-        raise TraceLensToolError("tracelens_patch launch returned an unexpected object")
-    return validate_result(out)
+def select(out: Any, capabilities: Iterable[str]) -> dict[str, Any]:
+    """Merge the requested capabilities TraceLens reports available into a layer."""
+    if not isinstance(out, dict) or out.get("kind") not in _OUTPUT_KINDS:
+        raise TraceLensToolError("tracelens_patch returned an unexpected object")
+    if out.get("schema") != SCHEMA:
+        raise TraceLensToolError(
+            f"tracelens_patch output has schema {out.get('schema')!r}; "
+            f"Magpie supports {SCHEMA}"
+        )
+    available, unavailable = out.get("available"), out.get("unavailable")
+    if not isinstance(available, dict) or not isinstance(unavailable, dict):
+        raise TraceLensToolError("tracelens_patch returned no capabilities")
+    layer: dict[str, Any] = {key: kind() for key, kind in _LAYER_KEYS.items()}
+    if isinstance(out.get("site"), str) and out["site"]:
+        layer["env_prepend"]["PYTHONPATH"] = [out["site"]]
+    enabled, missing = [], {}
+    for name in capabilities:
+        if name in available:
+            spec = available[name]
+            if not isinstance(spec, dict):
+                raise TraceLensToolError(
+                    f"tracelens_patch capability {name} is malformed"
+                )
+            for arg in spec.get("server_args", []):
+                if arg not in layer["args"]:
+                    layer["args"].append(arg)
+            for key, entries in (spec.get("env_prepend") or {}).items():
+                merged = layer["env_prepend"].setdefault(key, [])
+                merged += [entry for entry in entries if entry not in merged]
+            for key in (
+                "env",
+                "profiler_config",
+                "profiler_config_dirs",
+                "profile_request",
+            ):
+                layer[key].update(spec.get(key) or {})
+            enabled.append(name)
+        elif name in unavailable:
+            missing[name] = str(unavailable[name])
+    patch = out.get("patch") or {}
+    framework = out.get("framework") or {}
+    return validate_result(
+        {
+            "ready": not missing,
+            "summary": out.get("summary")
+            or f"{framework.get('framework')} {framework.get('version')}: "
+            f"patch {patch.get('status')}",
+            "degraded": [f"{name}: {reason}" for name, reason in missing.items()],
+            "patch_status": patch.get("status"),
+            "tracelens_commit": out.get("tracelens_commit"),
+            "enabled": enabled,
+            "unavailable": missing,
+            "layer": layer,
+        }
+    )
 
 
 def validate_result(out: Any) -> dict[str, Any]:
-    """Check a launch result (fresh or recorded) and return it in canonical form."""
+    """Check a selection result (fresh or recorded) and return it in canonical form."""
     if not isinstance(out, dict):
-        raise TraceLensToolError("TraceLens launch result must be an object")
+        raise TraceLensToolError("TraceLens result must be an object")
     layer = out.get("layer")
     if not isinstance(layer, dict):
-        raise TraceLensToolError("tracelens_patch launch returned no layer")
+        raise TraceLensToolError("TraceLens result has no layer")
     canonical: dict[str, Any] = {}
     for key, kind in _LAYER_KEYS.items():
         value = layer.get(key, kind())
@@ -145,35 +193,52 @@ def validate_result(out: Any) -> dict[str, Any]:
                 f"tracelens_patch profiler_config_dirs.{key} must be a relative name"
             )
     if type(out.get("ready")) is not bool or not _strings(out.get("degraded", [])):
-        raise TraceLensToolError(
-            "tracelens_patch launch returned an invalid ready/degraded"
-        )
+        raise TraceLensToolError("TraceLens result has an invalid ready/degraded")
+    unavailable = out.get("unavailable", {})
+    if not _strings(out.get("enabled", [])) or not isinstance(unavailable, dict):
+        raise TraceLensToolError("TraceLens result has invalid capabilities")
     return {
         "ready": out["ready"],
         "summary": str(out.get("summary", "")),
         "degraded": list(out.get("degraded", [])),
-        "notes": [str(note) for note in out.get("notes", [])],
         "patch_status": out.get("patch_status"),
         "tracelens_commit": out.get("tracelens_commit"),
-        "receipt_sha256": out.get("receipt_sha256"),
+        "enabled": list(out.get("enabled", [])),
+        "unavailable": {str(k): str(v) for k, v in unavailable.items()},
         "layer": canonical,
     }
 
 
 def summary(result: dict[str, Any]) -> dict[str, Any]:
-    """The parts of a launch result worth recording next to a capture."""
+    """The parts of a selection result worth recording next to a capture."""
     return {
         key: result[key]
-        for key in ("ready", "summary", "degraded", "patch_status", "tracelens_commit")
+        for key in (
+            "ready",
+            "summary",
+            "enabled",
+            "degraded",
+            "patch_status",
+            "tracelens_commit",
+        )
     }
 
 
 def require_ready(result: dict[str, Any], what: str) -> None:
-    if not result["ready"]:
-        degraded = "; ".join(result["degraded"]) or "no detail available"
+    """Fail when any requested capability is unavailable."""
+    require(result, list(result["unavailable"]), what)
+
+
+def require(result: dict[str, Any], names: Iterable[str], what: str) -> None:
+    missing = [name for name in names if name not in result["enabled"]]
+    if missing:
+        reasons = "; ".join(
+            f"{name}: {result['unavailable'].get(name, 'not requested or not offered')}"
+            for name in missing
+        )
         raise RuntimeError(
-            f"TraceLens reports this runtime is not ready for {what}: "
-            f"{result['summary']} ({degraded})"
+            f"TraceLens cannot provide {', '.join(missing)} for {what}: "
+            f"{result['summary']} ({reasons})"
         )
 
 

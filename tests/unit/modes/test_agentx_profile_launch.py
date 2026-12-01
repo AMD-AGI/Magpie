@@ -232,10 +232,10 @@ def _tracelens(**layer):
         "ready": True,
         "summary": "stub",
         "degraded": [],
-        "notes": [],
         "patch_status": "not_needed",
         "tracelens_commit": "0" * 40,
-        "receipt_sha256": None,
+        "enabled": ["detailed_annotations"],
+        "unavailable": {},
         "layer": {**base, **layer},
     }
 

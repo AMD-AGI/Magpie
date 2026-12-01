@@ -1,6 +1,6 @@
 import pytest
 
-# Opt out with ``@pytest.mark.real_tracelens_launch``.
+# Opt out with ``@pytest.mark.real_tracelens_patch``.
 TRACELENS_LAYERS = {
     "sglang": {
         "args": ["--enable-profile-cuda-graph"],
@@ -46,28 +46,30 @@ def tracelens_result(framework, ready=True, **layer):
     return {
         "ready": ready,
         "summary": f"{framework}: stub",
-        "degraded": [] if ready else ["detailed annotations: not supported"],
-        "notes": [],
+        "degraded": [] if ready else ["detailed_annotations: not supported"],
         "patch_status": "applied",
         "tracelens_commit": "0" * 40,
-        "receipt_sha256": None,
+        "enabled": ["detailed_annotations"] if ready else [],
+        "unavailable": {} if ready else {"detailed_annotations": "not supported"},
         "layer": base,
     }
 
 
 def pytest_configure(config):
     config.addinivalue_line(
-        "markers", "real_tracelens_launch: run the real TraceLens launch step"
+        "markers", "real_tracelens_patch: run the real TraceLens capability step"
     )
 
 
 @pytest.fixture(autouse=True)
-def _stub_tracelens_launch(request, monkeypatch):
-    if request.node.get_closest_marker("real_tracelens_launch"):
+def _stub_tracelens_capabilities(request, monkeypatch):
+    if request.node.get_closest_marker("real_tracelens_patch"):
         return
     from Magpie.modes.benchmark.tracelens_inference import TraceLensInferencePipeline
 
-    def launch(self, workspace, runtime=None):
+    def capabilities(self, workspace, runtime=None):
         return tracelens_result(self.config.framework), {}
 
-    monkeypatch.setattr(TraceLensInferencePipeline, "_tracelens_launch", launch)
+    monkeypatch.setattr(
+        TraceLensInferencePipeline, "_tracelens_capabilities", capabilities
+    )

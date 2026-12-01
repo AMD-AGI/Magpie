@@ -42,7 +42,7 @@ BACKUP_SUFFIX = ".tracelens.bak"
 CLI_SPLIT_TRACE = "TraceLens_split_trace"
 CLI_INFERENCE_REPORT = "TraceLens_generate_perf_report_pytorch_inference"
 SGLANG_GRAPH_CAPTURE_DIR = "graph_capture_profile"
-TRACELENS_LAUNCH_TIMEOUT_SECONDS = 300
+TRACELENS_TOOL_TIMEOUT_SECONDS = 300
 # A TraceLens layer never overrides these.
 VLLM_PROFILER_CONFIG_OWNED = {
     "profiler",
@@ -437,7 +437,9 @@ class TraceLensInferencePipeline:
 
         before = dict(envs)
         try:
-            tracelens, server_base_env = self._tracelens_launch(workspace, runtime)
+            tracelens, server_base_env = self._tracelens_capabilities(
+                workspace, runtime
+            )
             result["tracelens"] = {k: v for k, v in tracelens.items() if k != "layer"}
             layer = tracelens["layer"]
             self._apply_layer(envs, layer, result, server_base_env)
@@ -468,13 +470,11 @@ class TraceLensInferencePipeline:
         }
         return result
 
-    def _tracelens_launch(
+    def _tracelens_capabilities(
         self, workspace: Path, runtime: Optional[Dict[str, Any]]
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """Return TraceLens's launch result and the environment the server inherits."""
+        """Select TraceLens capabilities and return the server's inherited env."""
         framework = self.config.framework
-        extra_key = f"EXTRA_{framework.upper()}_ARGS"
-        server_args = shlex.split(str(self.config.envs.get(extra_key, "") or ""))
         tool = (runtime or {}).get("tracelens_tool")
         if not tool:
             tool = str(
@@ -487,53 +487,42 @@ class TraceLensInferencePipeline:
 
         if self.config.is_local:
             python = shutil.which("python3") or sys.executable
-            receipt = state / "receipt.json"
             if self.tl_config.auto_patch_runtime:
-                prepared = tracelens_layer.run_tool(
-                    [
-                        python,
-                        *tracelens_layer.prepare_command(
-                            tool, framework, "copy", str(receipt), str(state / "site")
-                        ),
-                    ],
-                    timeout=TRACELENS_LAUNCH_TIMEOUT_SECONDS,
-                )
-                logger.info("TraceLens prepare: %s", prepared.get("summary"))
-            command = [
-                python,
-                *tracelens_layer.launch_command(
+                args = tracelens_layer.apply_command(
                     tool,
                     framework,
-                    server_args,
-                    receipt=str(receipt) if receipt.is_file() else None,
-                ),
-            ]
+                    "copy",
+                    str(state / "receipt.json"),
+                    str(state / "site"),
+                )
+            else:
+                args = tracelens_layer.detect_command(tool, framework)
+            command = [python, *args]
             server_base_env = dict(os.environ)
         else:
             image = str(self.config.docker_image)
-            command = [
-                "docker",
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "--entrypoint",
-                "python3",
-                "-v",
-                f"{tool}:{CONTAINER_TOOL}:ro",
-                image,
-                *tracelens_layer.launch_command(
-                    CONTAINER_TOOL, framework, server_args, receipt=IMAGE_RECEIPT
-                ),
-            ]
+            command = ["docker", "run", "--rm", "--network", "none", "--entrypoint"]
+            if self.tl_config.auto_patch_runtime:
+                command += ["cat", image, IMAGE_RECEIPT]
+            else:
+                command += [
+                    "python3",
+                    "-v",
+                    f"{tool}:{CONTAINER_TOOL}:ro",
+                    image,
+                    *tracelens_layer.detect_command(CONTAINER_TOOL, framework),
+                ]
             server_base_env = docker_image_env(image)
 
-        out = tracelens_layer.run_tool(command, timeout=TRACELENS_LAUNCH_TIMEOUT_SECONDS)
-        (state / "launch.json").write_text(json.dumps(out, indent=2) + "\n")
-        tracelens = tracelens_layer.validate_launch(out)
+        out = tracelens_layer.run_tool(command, timeout=TRACELENS_TOOL_TIMEOUT_SECONDS)
+        (state / "patch.json").write_text(json.dumps(out, indent=2) + "\n")
+        tracelens = tracelens_layer.select(out, self.tl_config.capabilities)
         logger.info("TraceLens: %s", tracelens["summary"])
+        logger.info(
+            "TraceLens capabilities enabled: %s", ", ".join(tracelens["enabled"])
+        )
         for item in tracelens["degraded"]:
-            logger.warning("TraceLens degraded: %s", item)
+            logger.warning("TraceLens capability unavailable: %s", item)
         if self.tl_config.require_ready:
             tracelens_layer.require_ready(tracelens, "TraceLens inference analysis")
         return tracelens, server_base_env

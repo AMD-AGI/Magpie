@@ -91,7 +91,14 @@ benchmark:
                                     # the derived image.
       tracelens_repo_path: null     # Optional checkout; otherwise use the cache
       tracelens_ref: main           # Branch, tag, or commit for the cached clone
-      require_ready: false          # Fail when TraceLens reports not ready
+      capabilities:                 # TraceLens capabilities to turn on if available
+        - detailed_annotations
+        - graph_capture_trace
+        - record_shapes
+        - with_stack
+        - kernel_shapes
+        - trace_markers
+      require_ready: false          # Fail when a requested capability is unavailable
       extension_wheel_path: null    # Optional local TraceLens extension wheel
       cli_timeout_seconds: 2400     # TraceLens postprocess timeout per command
       export_format: csv            # "csv" or "excel"
@@ -351,9 +358,10 @@ not enable profiling. CLI equivalents are `--torch-profiler-start-seconds` and
 `detailed_annotations` defaults to `false`, preserving ordinary torch traces
 and PyTorch TraceLens reports on stock profiler-capable frameworks. Set it to
 `true` for enhanced shape/roofline diagnostics only with an instrumented SGLang
-or vLLM runtime. Magpie runs TraceLens's `tracelens_patch launch` with the
-server's interpreter, merges the launch layer it returns, and fails before
-launch when TraceLens reports the runtime is not ready. Degraded features are
+or vLLM runtime. Magpie asks TraceLens's `tracelens_patch`, run with the
+server's interpreter, which capabilities the runtime has, turns on those listed
+in `profiler.tracelens.capabilities`, and fails before launch when
+`detailed_annotations` is unavailable. Other unavailable capabilities are
 recorded in launch evidence and capture manifests. Configured arguments and
 environment variables keep their values; Magpie keeps the capture window, step
 count, and output directories. It does not modify the pinned InferenceX

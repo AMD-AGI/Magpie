@@ -3,7 +3,7 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""TraceLens-ready runtime images, built by TraceLens's ``tracelens_patch prepare``."""
+"""TraceLens-ready runtime images, built by TraceLens's ``tracelens_patch apply``."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ ARG FRAMEWORK
 ARG TRACELENS_COMMIT
 COPY . /opt/tracelens/src
 RUN TRACELENS_COMMIT="${{TRACELENS_COMMIT}}" python3 /opt/tracelens/src/{TOOL_DIR_NAME} \\
-        prepare --framework "${{FRAMEWORK}}" --mode in-place --receipt {IMAGE_RECEIPT} \\
+        apply --framework "${{FRAMEWORK}}" --mode in-place --receipt {IMAGE_RECEIPT} \\
     && cp -r /opt/tracelens/src/{TOOL_DIR_NAME} {TRACELENS_IMAGE_TOOL} \\
     && python3 -m pip install --no-cache-dir /opt/tracelens/src \\
     && rm -rf /opt/tracelens/src

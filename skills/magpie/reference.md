@@ -135,7 +135,8 @@ Important inference settings:
 | `auto_patch_runtime` | Build/reuse a Docker image prepared by TraceLens's `tracelens_patch` |
 | `tracelens_repo_path` | Pin the public TraceLens checkout used for runtime preparation |
 | `tracelens_ref` | Branch, tag, or commit for Magpie's cached TraceLens clone (default `main`) |
-| `require_ready` | Fail when TraceLens reports the runtime is not ready for detailed traces |
+| `capabilities` | TraceLens capabilities to turn on when the runtime has them (default: all Magpie knows) |
+| `require_ready` | Fail when a requested capability is unavailable |
 | `extension_wheel_path` | Add an optional local TraceLens extension to the runtime |
 | `cli_timeout_seconds` | Timeout for each post-processing command |
 | `export_format` | `csv` or `excel` |

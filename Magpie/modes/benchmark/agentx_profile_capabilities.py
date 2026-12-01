@@ -2,20 +2,20 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # See LICENSE for license information.
 ###############################################################################
-"""Ask TraceLens what a profiled launch needs, using the server's interpreter.
+"""Ask TraceLens which capabilities the server's runtime has, using its interpreter.
 
 Standard library only: it runs inside the serving image.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
-import time
 from typing import Any
 
 if __package__:
@@ -102,7 +102,7 @@ def _python_prefix(
     return prefix, script_directory
 
 
-def tracelens_launch(
+def tracelens_capabilities(
     framework: str,
     argv: list[str],
     env: dict[str, str],
@@ -110,7 +110,6 @@ def tracelens_launch(
     timeout: float,
     tracelens: dict[str, Any],
 ) -> dict[str, Any]:
-    """Run TraceLens's launch with the server's interpreter, never Magpie's."""
     if framework not in {"sglang", "vllm"}:
         raise ValueError("AgentX detailed profiling supports SGLang and vLLM")
     if (
@@ -139,34 +138,28 @@ def tracelens_launch(
         tool_env["PYTHONPATH"] = os.pathsep.join(
             part for part in (script_directory, env.get("PYTHONPATH", "")) if part
         )
-    deadline = time.monotonic() + timeout
     receipt = tracelens.get("receipt")
+    capabilities = tracelens.get("capabilities", tracelens_layer.DEFAULT_CAPABILITIES)
     try:
         if tracelens.get("prepare"):
-            tracelens_layer.run_tool(
-                [
-                    *prefix,
-                    *tracelens_layer.prepare_command(
-                        tool, framework, "copy", receipt, tracelens.get("site")
-                    ),
-                ],
-                timeout=max(0.001, deadline - time.monotonic()),
-                env=tool_env,
-                cwd=location,
+            args = tracelens_layer.apply_command(
+                tool, framework, "copy", receipt, tracelens.get("site")
             )
+        elif receipt and Path(receipt).is_file():
+            try:
+                out = json.loads(Path(receipt).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise tracelens_layer.TraceLensToolError(
+                    f"cannot read TraceLens receipt {receipt}: {exc}"
+                ) from exc
+            return tracelens_layer.select(out, capabilities)
+        else:
+            args = tracelens_layer.detect_command(tool, framework)
         out = tracelens_layer.run_tool(
-            [
-                *prefix,
-                *tracelens_layer.launch_command(
-                    tool, framework, argv[1:], receipt=receipt
-                ),
-            ],
-            timeout=max(0.001, deadline - time.monotonic()),
-            env=tool_env,
-            cwd=location,
+            [*prefix, *args], timeout=timeout, env=tool_env, cwd=location
         )
-        return tracelens_layer.validate_launch(out)
+        return tracelens_layer.select(out, capabilities)
     except tracelens_layer.TraceLensToolError as exc:
         raise RuntimeError(
-            f"AgentX {framework} TraceLens launch failed using {shlex.join(prefix)}: {exc}"
+            f"AgentX {framework} TraceLens failed using {shlex.join(prefix)}: {exc}"
         ) from exc

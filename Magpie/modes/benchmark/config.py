@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from .agentx_launch import validate_overrides
+from .tracelens_layer import DEFAULT_CAPABILITIES as DEFAULT_TRACELENS_CAPABILITIES
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +187,9 @@ class TraceLensConfig:
         tracelens_repo_path: TraceLens checkout (default: $TRACELENS_REPO_PATH,
             then a cached clone).
         tracelens_ref: TraceLens ref for the cached clone (default: main).
-        require_ready: Fail when TraceLens reports the runtime is not ready.
+        capabilities: TraceLens capabilities to turn on when the runtime has them
+            (default: all that Magpie knows).
+        require_ready: Fail when a requested capability is unavailable.
         extension_wheel_path: Optional local TraceLens extension wheel to install
             as a final layer on the TraceLens-ready runtime image.
         runtime_patch_image_tag: Optional Docker tag for the derived image.
@@ -207,6 +210,9 @@ class TraceLensConfig:
     auto_patch_runtime: bool = True
     tracelens_repo_path: Optional[str] = None
     tracelens_ref: str = "main"
+    capabilities: List[str] = field(
+        default_factory=lambda: list(DEFAULT_TRACELENS_CAPABILITIES)
+    )
     require_ready: bool = False
     extension_wheel_path: Optional[str] = None
     runtime_patch_image_tag: Optional[str] = None
@@ -234,6 +240,15 @@ class TraceLensConfig:
         self.analysis_stages = self._normalize_analysis_stages(
             self.analysis_stages
         )
+        if isinstance(self.capabilities, str):
+            self.capabilities = [
+                part.strip() for part in self.capabilities.split(",") if part.strip()
+            ]
+        if not isinstance(self.capabilities, (list, tuple)) or not all(
+            isinstance(name, str) for name in self.capabilities
+        ):
+            raise ValueError("capabilities must be a list of capability names")
+        self.capabilities = list(dict.fromkeys(self.capabilities))
         if self.num_steps <= 0:
             raise ValueError(f"num_steps must be positive, got {self.num_steps}")
         if self.cli_timeout_seconds <= 0:
@@ -329,6 +344,7 @@ class TraceLensConfig:
             "auto_patch_runtime": self.auto_patch_runtime,
             "tracelens_repo_path": self.tracelens_repo_path,
             "tracelens_ref": self.tracelens_ref,
+            "capabilities": list(self.capabilities),
             "require_ready": self.require_ready,
             "extension_wheel_path": self.extension_wheel_path,
             "runtime_patch_image_tag": self.runtime_patch_image_tag,
@@ -363,6 +379,7 @@ class TraceLensConfig:
             auto_patch_runtime=bool(data.get("auto_patch_runtime", True)),
             tracelens_repo_path=data.get("tracelens_repo_path"),
             tracelens_ref=str(data.get("tracelens_ref") or "main"),
+            capabilities=data.get("capabilities", list(DEFAULT_TRACELENS_CAPABILITIES)),
             require_ready=bool(data.get("require_ready", False)),
             extension_wheel_path=data.get("extension_wheel_path"),
             runtime_patch_image_tag=data.get("runtime_patch_image_tag"),

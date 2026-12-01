@@ -125,6 +125,8 @@ def _tracelens(profile_request):
         "degraded": [],
         "patch_status": "not_needed",
         "tracelens_commit": "0" * 40,
+        "enabled": ["detailed_annotations"],
+        "unavailable": {},
         "layer": {
             "args": [],
             "env": {},
@@ -153,6 +155,7 @@ def test_sglang_enhanced_request_carries_tracelens_fields(harness, field):
     expected = {
         "ready": True,
         "summary": "sglang 0.5.21: no patch needed",
+        "enabled": ["detailed_annotations"],
         "degraded": [],
         "patch_status": "not_needed",
         "tracelens_commit": "0" * 40,

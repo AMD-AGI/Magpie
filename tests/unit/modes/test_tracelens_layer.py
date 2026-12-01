@@ -1,4 +1,4 @@
-"""Magpie merges TraceLens's launch layer without reading framework versions."""
+"""Magpie selects TraceLens capabilities without reading framework versions."""
 
 import json
 import sys
@@ -26,6 +26,7 @@ def test_validate_result_fills_missing_layer_keys():
     assert tl.summary(result) == {
         "ready": True,
         "summary": "stub",
+        "enabled": [],
         "degraded": [],
         "patch_status": None,
         "tracelens_commit": None,
@@ -46,6 +47,8 @@ def test_validate_result_fills_missing_layer_keys():
         {"ready": True, "layer": {"profiler_config_dirs": {"x": "/abs"}}},
         {"ready": True, "layer": {"profiler_config_dirs": {"x": "a/../../b"}}},
         {"ready": True, "layer": {"profiler_config_dirs": {"x": ""}}},
+        {"ready": True, "enabled": "x", "layer": {}},
+        {"ready": True, "unavailable": ["x"], "layer": {}},
     ],
 )
 def test_validate_result_rejects_malformed_output(out):
@@ -53,24 +56,84 @@ def test_validate_result_rejects_malformed_output(out):
         tl.validate_result(out)
 
 
-def test_validate_launch_requires_the_launch_kind():
-    with pytest.raises(tl.TraceLensToolError, match="unexpected object"):
-        tl.validate_launch({"ready": True, "layer": {}})
+def _report(available, unavailable=None, **extra):
+    return {
+        "schema": 1,
+        "kind": "tracelens_patch.receipt",
+        "summary": "sglang 0.5.18: patch applied",
+        "patch": {"status": "applied"},
+        "available": available,
+        "unavailable": unavailable or {},
+        **extra,
+    }
 
 
-def test_require_ready_names_what_is_degraded():
-    result = tl.validate_result(
+def test_select_merges_only_requested_available_capabilities():
+    report = _report(
         {
-            "ready": False,
-            "summary": "sglang 0.5.18",
-            "degraded": ["graph capture"],
-            "layer": {},
-        }
+            "graph_capture_trace": {
+                "source": "patch",
+                "server_args": ["--enable-profile-cuda-graph"],
+                "env": {"SGLANG_GRAPH_BATCH_CAPTURE": "True"},
+            },
+            "with_stack": {
+                "source": "upstream",
+                "env": {"SGLANG_PROFILE_WITH_STACK": "True"},
+                "profile_request": {"with_stack": True},
+            },
+            "kernel_shapes": {
+                "source": "tool",
+                "env_prepend": {"PYTHONPATH": ["/tools/shape"]},
+            },
+        },
+        {"detailed_annotations": "needs the TraceLens patch"},
+        site="/ws/site",
+    )
+    result = tl.select(
+        report, ["with_stack", "kernel_shapes", "detailed_annotations", "trace_markers"]
+    )
+    assert result["enabled"] == ["with_stack", "kernel_shapes"]
+    assert result["unavailable"] == {
+        "detailed_annotations": "needs the TraceLens patch"
+    }
+    assert result["ready"] is False
+    assert result["patch_status"] == "applied"
+    assert result["layer"]["args"] == []
+    assert result["layer"]["env"] == {"SGLANG_PROFILE_WITH_STACK": "True"}
+    assert result["layer"]["env_prepend"] == {
+        "PYTHONPATH": ["/ws/site", "/tools/shape"]
+    }
+    assert result["layer"]["profile_request"] == {"with_stack": True}
+
+
+@pytest.mark.parametrize(
+    "out,match",
+    [
+        ({"schema": 1, "kind": "other"}, "unexpected object"),
+        ({"schema": 2, "kind": "tracelens_patch.detect"}, "schema 2"),
+        ({"schema": 1, "kind": "tracelens_patch.detect"}, "no capabilities"),
+        (_report({"x": "flag"}), "malformed"),
+    ],
+)
+def test_select_rejects_malformed_reports(out, match):
+    with pytest.raises(tl.TraceLensToolError, match=match):
+        tl.select(out, ["x"])
+
+
+def test_require_names_what_is_unavailable():
+    result = tl.select(
+        _report({"with_stack": {}}, {"detailed_annotations": "no patch"}),
+        ["detailed_annotations", "with_stack"],
     )
     with pytest.raises(
-        RuntimeError, match=r"not ready for X: sglang 0\.5\.18 \(graph capture\)"
+        RuntimeError,
+        match=r"cannot provide detailed_annotations for X: .*"
+        r"\(detailed_annotations: no patch\)",
     ):
         tl.require_ready(result, "X")
+    tl.require(result, ["with_stack"], "X")
+    with pytest.raises(RuntimeError, match="graph_capture_trace: not requested"):
+        tl.require(result, ["graph_capture_trace"], "X")
     tl.require_ready(_result(), "X")
 
 
@@ -142,25 +205,21 @@ def test_run_tool_rejects_another_schema_and_non_json(tmp_path):
 
 
 def test_run_tool_returns_the_output(tmp_path):
-    out = {"schema": 1, "kind": "tracelens_patch.launch", "ready": True, "layer": {}}
+    out = {"schema": 1, "kind": "tracelens_patch.detect", "available": {}}
     command = _tool(tmp_path, f"print({json.dumps(json.dumps(out))})")
     assert tl.run_tool(command, timeout=30) == out
 
 
-def test_commands_put_server_args_after_the_separator():
-    assert tl.launch_command("tool", "vllm", ["--x"], receipt="/r") == [
+def test_commands():
+    assert tl.detect_command("tool", "vllm") == [
         "tool",
-        "launch",
+        "detect",
         "--framework",
         "vllm",
-        "--receipt",
-        "/r",
-        "--",
-        "--x",
     ]
-    assert tl.prepare_command("tool", "sglang", "copy", "/r", "/site") == [
+    assert tl.apply_command("tool", "sglang", "copy", "/r", "/site") == [
         "tool",
-        "prepare",
+        "apply",
         "--framework",
         "sglang",
         "--mode",
@@ -170,3 +229,4 @@ def test_commands_put_server_args_after_the_separator():
         "--receipt",
         "/r",
     ]
+    assert "--site" not in tl.apply_command("tool", "sglang", "in-place", "/r")
