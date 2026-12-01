@@ -219,129 +219,102 @@ def test_invalid_start_seconds_cannot_enter_plan_or_launch(tmp_path, start):
         profile_server_spec({}, settings, tmp_path, CAPTURE_ID)
 
 
-@pytest.mark.parametrize("field", ["roofline_annotations", "detailed_annotations"])
-@pytest.mark.parametrize("shape", [False, True])
-@pytest.mark.parametrize("graph_shape", [False, True])
-def test_sglang_enhanced_launch_binds_detected_capabilities(
-    tmp_path, field, shape, graph_shape
-):
-    capabilities = {
-        "annotation_field": field,
-        "shape_discovery": shape,
-        "graph_capture": True,
-        "graph_shape_discovery": graph_shape,
+def _tracelens(**layer):
+    base = {
+        "args": [],
+        "env": {},
+        "env_prepend": {},
+        "profiler_config": {},
+        "profiler_config_dirs": {},
+        "profile_request": {},
     }
-    spec = {"framework": "sglang", "argv": ["python", "--model", "fixture"]}
-    derived = profile_server_spec(
-        spec,
-        {**SETTINGS, "detailed_annotations": True},
-        tmp_path,
-        CAPTURE_ID,
-        capabilities=capabilities,
-    )
-    assert "--enable-profile-cuda-graph" in derived["argv"]
-    assert (
-        "--enable-shape-discovery-for-cuda-graph-profile" in derived["argv"]
-    ) is graph_shape
-    assert "--disable-cuda-graph" not in derived["argv"]
-    assert derived["env"]["SGLANG_PROFILE_RECORD_SHAPES"] == "True"
-    assert derived["torch_profiler"]["capabilities"] == capabilities
-    eager = profile_server_spec(
-        spec,
-        {**SETTINGS, "detailed_annotations": True},
-        tmp_path,
-        CAPTURE_ID,
-        capabilities=capabilities,
-        launch_overrides={"version": 1, "append_args": ["--disable-cuda-graph"]},
-    )
-    assert "--enable-profile-cuda-graph" not in eager["argv"]
-    assert "--enable-shape-discovery-for-cuda-graph-profile" not in eager["argv"]
+    return {
+        "ready": True,
+        "summary": "stub",
+        "degraded": [],
+        "notes": [],
+        "patch_status": "not_needed",
+        "tracelens_commit": "0" * 40,
+        "receipt_sha256": None,
+        "layer": {**base, **layer},
+    }
 
 
-def test_sglang_graph_profiling_remains_required_only_for_graph_mode(tmp_path):
-    capabilities = {
-        "annotation_field": "detailed_annotations",
-        "shape_discovery": False,
-        "graph_capture": False,
-        "graph_shape_discovery": False,
+def test_sglang_launch_merges_the_tracelens_layer(tmp_path):
+    tracelens = _tracelens(
+        args=["--enable-profile-cuda-graph"],
+        env={
+            "SGLANG_PROFILE_RECORD_SHAPES": "True",
+            "SGLANG_TORCH_PROFILER_DIR": "/elsewhere",
+            "RECIPE_OWNED": "layer",
+        },
+    )
+    spec = {
+        "framework": "sglang",
+        "argv": ["python", "--model", "fixture"],
+        "env": {"RECIPE_OWNED": "recipe"},
     }
-    spec = {"framework": "sglang", "argv": ["python", "--model", "fixture"]}
     settings = {**SETTINGS, "detailed_annotations": True}
-    with pytest.raises(ValueError, match="require graph profiling support"):
-        profile_server_spec(
-            spec, settings, tmp_path, CAPTURE_ID, capabilities=capabilities
-        )
-    eager = profile_server_spec(
-        spec,
+    derived = profile_server_spec(
+        spec, settings, tmp_path, CAPTURE_ID, tracelens=tracelens
+    )
+    assert derived["argv"] == [*spec["argv"], "--enable-profile-cuda-graph"]
+    assert derived["env"]["SGLANG_PROFILE_RECORD_SHAPES"] == "True"
+    assert derived["env"]["SGLANG_TORCH_PROFILER_DIR"] == str(
+        tmp_path / "torch_trace" / CAPTURE_ID
+    )
+    assert derived["env"]["RECIPE_OWNED"] == "recipe"
+    assert derived["torch_profiler"]["tracelens"] == tracelens
+    present = profile_server_spec(
+        {**spec, "argv": [*spec["argv"], "--enable_profile_cuda_graph"]},
         settings,
         tmp_path,
         CAPTURE_ID,
-        capabilities=capabilities,
-        launch_overrides={"version": 1, "append_args": ["--disable-cuda-graph"]},
+        tracelens=tracelens,
     )
-    assert "--enable-profile-cuda-graph" not in eager["argv"]
-    assert "--enable-shape-discovery-for-cuda-graph-profile" not in eager["argv"]
-    assert eager["torch_profiler"]["capabilities"] == capabilities
+    assert "--enable-profile-cuda-graph" not in present["argv"]
 
 
-@pytest.mark.parametrize(
-    "field", ["capture_torch_profiler_dir", "capture_torch_profiler"]
-)
-def test_vllm_enhanced_launch_supports_new_and_old_capture_fields(tmp_path, field):
-    spec = {"framework": "vllm", "argv": ["python", "--model", "fixture"]}
-    capabilities = {
-        "annotation_field": "detailed_trace_annotation",
-        "capture_field": field,
-    }
+def test_vllm_launch_merges_profiler_fields_and_keeps_magpie_keys(tmp_path):
+    tracelens = _tracelens(
+        profiler_config={
+            "detailed_trace_annotation": True,
+            "torch_profiler_record_shapes": True,
+            "max_iterations": 999,
+        },
+        profiler_config_dirs={"capture_torch_profiler_dir": "capture_traces"},
+    )
     derived = profile_server_spec(
-        spec,
+        {"framework": "vllm", "argv": ["python", "--model", "fixture"]},
         {**SETTINGS, "detailed_annotations": True},
         tmp_path,
         CAPTURE_ID,
-        capabilities=capabilities,
+        tracelens=tracelens,
     )
     options = json.loads(derived["argv"][-1])
+    directory = tmp_path / "torch_trace" / CAPTURE_ID
     assert options["detailed_trace_annotation"] is True
     assert options["torch_profiler_record_shapes"] is True
-    assert options[field] == (
-        str(tmp_path / "torch_trace" / CAPTURE_ID / "capture_traces")
-        if field.endswith("_dir")
-        else True
-    )
-    eager = profile_server_spec(
-        spec,
-        {**SETTINGS, "detailed_annotations": True},
-        tmp_path,
-        CAPTURE_ID,
-        capabilities=capabilities,
-        launch_overrides={"version": 1, "append_args": ["--enforce-eager"]},
-    )
-    assert field not in json.loads(eager["argv"][-1])
+    assert options["max_iterations"] == SETTINGS["num_steps"]
+    assert options["torch_profiler_dir"] == str(directory)
+    assert options["capture_torch_profiler_dir"] == str(directory / "capture_traces")
 
 
-@pytest.mark.parametrize(
-    "flags,eager",
-    [
-        (["--enforce-eager", "--no-enforce-eager"], False),
-        (["--no-enforce-eager", "--enforce-eager"], True),
-    ],
-)
-def test_vllm_annotation_graph_options_follow_final_eager_setting(
-    tmp_path, flags, eager
-):
-    derived = profile_server_spec(
-        {"framework": "vllm", "argv": ["python", "--model", "fixture", *flags]},
-        {**SETTINGS, "detailed_annotations": True},
-        tmp_path,
-        CAPTURE_ID,
-        capabilities={
-            "annotation_field": "detailed_trace_annotation",
-            "capture_field": "capture_torch_profiler_dir",
-        },
-    )
-    assert (
-        "capture_torch_profiler_dir" in json.loads(derived["argv"][-1])
-    ) is not eager
+def test_tracelens_layer_requires_annotations_and_a_valid_layer(tmp_path):
+    spec = {"framework": "sglang", "argv": ["python"]}
+    with pytest.raises(ValueError, match="Unexpected AgentX TraceLens"):
+        profile_server_spec(
+            spec, SETTINGS, tmp_path, CAPTURE_ID, tracelens=_tracelens()
+        )
+    settings = {**SETTINGS, "detailed_annotations": True}
+    for bad in (
+        _tracelens(args="--flag"),
+        _tracelens(profiler_config_dirs={"x": "/abs"}),
+        _tracelens(profiler_config_dirs={"x": "../up"}),
+        {**_tracelens(), "ready": "yes"},
+    ):
+        with pytest.raises(RuntimeError):
+            profile_server_spec(spec, settings, tmp_path, CAPTURE_ID, tracelens=bad)
 
 
 def test_plan_handles_extreme_finite_duration_interval_ratio():

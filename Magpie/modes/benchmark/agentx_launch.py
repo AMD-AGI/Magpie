@@ -73,6 +73,36 @@ DEFAULT_ENV: dict[str, dict[str, str]] = {
     "vllm": {"VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800"},
 }
 
+_RUNTIME_ENV_NAMES = frozenset(
+    {"PATH", "PYTHONPATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "GPU_ARCHS"}
+)
+_RUNTIME_ENV_PREFIXES = (
+    "SGLANG_",
+    "VLLM_",
+    "ATOM_",
+    "TRACELENS_",
+    "AITER_",
+    "TRITON_",
+    "TORCH_",
+    "PYTORCH_",
+    "HIP_",
+    "ROCR_",
+    "HSA_",
+    "NCCL_",
+    "RCCL_",
+    "OMP_",
+)
+
+
+def _recorded_runtime_name(name: str) -> bool:
+    """Whether launch evidence records this server environment variable."""
+    return (
+        name in _RUNTIME_ENV_NAMES or name.startswith(_RUNTIME_ENV_PREFIXES)
+    ) and not any(
+        word in name.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "API_KEY")
+    )
+
+
 PROTECTED_ENV = frozenset(
     {
         "PROFILE",
@@ -451,15 +481,11 @@ def read_launch_evidence(config: BenchmarkConfig, workspace: Path) -> dict[str, 
                 settings,
                 workspace,
                 profiling.get("capture_id"),
-                capabilities=profiling.get("capabilities"),
+                tracelens=profiling.get("tracelens"),
                 launch_overrides=config.agentx.launch_overrides,
             )
-            if settings.get("detailed_annotations") and not profiling.get(
-                "capabilities"
-            ):
-                raise ValueError(
-                    "AgentX detailed annotation capability evidence is missing"
-                )
+            if settings.get("detailed_annotations") and not profiling.get("tracelens"):
+                raise ValueError("AgentX TraceLens launch evidence is missing")
             if profiling != spec["torch_profiler"]:
                 raise ValueError("AgentX profiler configuration evidence mismatch")
             if (
@@ -468,16 +494,14 @@ def read_launch_evidence(config: BenchmarkConfig, workspace: Path) -> dict[str, 
                 != spec["env"]["SGLANG_TORCH_PROFILER_DIR"]
             ):
                 raise ValueError("AgentX profiler output environment mismatch")
-            if config.framework == "sglang" and settings.get("detailed_annotations"):
-                for name in (
-                    "SGLANG_PROFILE_WITH_STACK",
-                    "SGLANG_PROFILE_RECORD_SHAPES",
-                    "SGLANG_GRAPH_BATCH_CAPTURE",
+            for name in (
+                (profiling.get("tracelens") or {}).get("layer", {}).get("env", {})
+            ):
+                if (
+                    _recorded_runtime_name(name)
+                    and runtime.get(name) != spec["env"][name]
                 ):
-                    if runtime.get(name) != spec["env"][name]:
-                        raise ValueError(
-                            f"AgentX annotation environment mismatch: {name}"
-                        )
+                    raise ValueError(f"AgentX annotation environment mismatch: {name}")
         elif profiling is not None:
             raise ValueError("Unexpected AgentX profiler launch evidence")
         if evidence.get("owner") != "magpie":
@@ -581,36 +605,7 @@ def prepare_server_launch(
         "runtime_environment": {
             name: value
             for name, value in sorted(child_env.items())
-            if (
-                name
-                in {
-                    "PATH",
-                    "PYTHONPATH",
-                    "LD_LIBRARY_PATH",
-                    "LIBRARY_PATH",
-                    "GPU_ARCHS",
-                }
-                or name.startswith(
-                    (
-                        "SGLANG_",
-                        "VLLM_",
-                        "AITER_",
-                        "TRITON_",
-                        "TORCH_",
-                        "PYTORCH_",
-                        "HIP_",
-                        "ROCR_",
-                        "HSA_",
-                        "NCCL_",
-                        "RCCL_",
-                        "OMP_",
-                    )
-                )
-            )
-            and not any(
-                word in name.upper()
-                for word in ("TOKEN", "PASSWORD", "SECRET", "API_KEY")
-            )
+            if _recorded_runtime_name(name)
         },
     }
     if server_spec is not None:

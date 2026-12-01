@@ -86,10 +86,12 @@ benchmark:
       analysis_mode: inference      # Optional, default: inference
       analysis_stages: all          # Optional, default: all
       auto_patch_runtime: true      # Optional, default: true for Docker runs
-                                    # Patches vLLM v0.14-v0.25 and SGLang. vLLM
-                                    # v0.26+ and ATOM ship the profiler options
-                                    # upstream and only get TraceLens installed.
-      tracelens_repo_path: null     # Optional checkout; otherwise clone main
+                                    # TraceLens decides whether the framework
+                                    # needs a patch; Magpie builds and caches
+                                    # the derived image.
+      tracelens_repo_path: null     # Optional checkout; otherwise use the cache
+      tracelens_ref: main           # Branch, tag, or commit for the cached clone
+      require_ready: false          # Fail when TraceLens reports not ready
       extension_wheel_path: null    # Optional local TraceLens extension wheel
       cli_timeout_seconds: 2400     # TraceLens postprocess timeout per command
       export_format: csv            # "csv" or "excel"
@@ -349,17 +351,14 @@ not enable profiling. CLI equivalents are `--torch-profiler-start-seconds` and
 `detailed_annotations` defaults to `false`, preserving ordinary torch traces
 and PyTorch TraceLens reports on stock profiler-capable frameworks. Set it to
 `true` for enhanced shape/roofline diagnostics only with an instrumented SGLang
-or vLLM runtime. Magpie probes the actual server environment and fails before
-launch if required annotation capabilities are absent. SGLang request and graph
-shape discovery are optional and enabled independently when supported; absent
-support is recorded in launch evidence and capture manifests. Graph-mode SGLang
-still requires graph profiling support. Magpie maps the
-setting to the supported new or old framework fields, including shape/stack
-recording and graph profiling when graphs are enabled; it keeps eager mode
-unchanged. Magpie owns these framework flags, while callers supply the
-instrumented image/source overlay and this canonical boolean. It does not
-modify the pinned InferenceX checkout. Downstream consumers must still validate
-shape evidence before accepting a trace for enhanced analysis.
+or vLLM runtime. Magpie runs TraceLens's `tracelens_patch launch` with the
+server's interpreter, merges the launch layer it returns, and fails before
+launch when TraceLens reports the runtime is not ready. Degraded features are
+recorded in launch evidence and capture manifests. Configured arguments and
+environment variables keep their values; Magpie keeps the capture window, step
+count, and output directories. It does not modify the pinned InferenceX
+checkout. Downstream consumers must still validate shape evidence before
+accepting a trace for enhanced analysis.
 
 The default is one capture with a 200-second interval. A request for one capture
 retains the `torch_trace/<capture_id>/` layout. Requests for multiple captures use
@@ -462,7 +461,7 @@ benchmark:
       # analysis_mode defaults to inference
       # analysis_stages defaults to all (prefilldecode, decode, prefill)
       # auto_patch_runtime defaults to true for Docker runs
-      # tracelens_repo_path can select a checkout; otherwise Magpie clones main
+      # tracelens_repo_path can select a checkout; otherwise Magpie fetches tracelens_ref
       # extension_wheel_path can add a local TraceLens extension to the image
       # cli_timeout_seconds defaults to 1800
       export_format: csv

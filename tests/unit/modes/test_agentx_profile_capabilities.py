@@ -1,5 +1,6 @@
-"""Capability probes use the selected runtime without starting a GPU server."""
+"""TraceLens's launch runs with the server's interpreter, never Magpie's."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,169 +10,120 @@ import pytest
 
 from Magpie.modes.benchmark import agentx_profile_capabilities as capabilities
 
+# Stands in for TraceLens's tracelens_patch: records how it was run and
+# answers like ``launch`` does, ready when the framework is importable.
+STUB_TOOL = r"""
+import importlib.util, json, os, sys, time
+args = sys.argv[1:]
+command, framework = args[0], args[args.index("--framework") + 1]
+if os.environ.get("STUB_SLEEP"):
+    time.sleep(float(os.environ["STUB_SLEEP"]))
+if os.environ.get("STUB_OUTPUT") is not None:
+    sys.stdout.write(os.environ["STUB_OUTPUT"])
+    sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+found = importlib.util.find_spec(framework) is not None
+with open(os.environ["STUB_LOG"], "a") as log:
+    log.write(json.dumps({
+        "command": command, "argv": args, "executable": sys.executable,
+        "no_site": sys.flags.no_site, "found": found,
+    }) + "\n")
+if command == "prepare":
+    print(json.dumps({"schema": 1, "summary": "prepared"}))
+    sys.exit(0)
+print(json.dumps({
+    "schema": 1, "kind": "tracelens_patch.launch", "ready": found,
+    "summary": f"{framework}: stub", "degraded": [] if found else ["missing"],
+    "layer": {"args": ["--enable-profile-cuda-graph"], "env": {"A": "1"},
+              "env_prepend": {"PYTHONPATH": ["/tool"]}, "profiler_config": {},
+              "profiler_config_dirs": {}, "profile_request": {"x": True}},
+}))
+"""
 
-def _module(root, name, text):
-    path = root.joinpath(*name.split(".")).with_suffix(".py")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    for parent in path.parents:
-        if parent == root:
-            break
-        (parent / "__init__.py").touch()
-    path.write_text(text)
+
+def _tool(root):
+    tool = root / "tracelens_patch"
+    tool.mkdir()
+    (tool / "__main__.py").write_text(STUB_TOOL)
+    return tool
 
 
-def _environment(root):
-    return {**os.environ, "PYTHONPATH": str(root), "MAGPIE_PROBE_OVERLAY": "selected"}
+def _package(root, name):
+    (root / name).mkdir(parents=True)
+    (root / name / "__init__.py").write_text("raise RuntimeError('must not import')\n")
 
 
-def _probe(root, framework, argv=None, **kwargs):
-    return capabilities.probe_profile_capabilities(
+def _log(root):
+    path = root / "log.jsonl"
+    return (
+        [json.loads(line) for line in path.read_text().splitlines()]
+        if path.exists()
+        else []
+    )
+
+
+def _environment(root, **extra):
+    return {
+        **os.environ,
+        "PYTHONPATH": str(root),
+        "STUB_LOG": str(root / "log.jsonl"),
+        **extra,
+    }
+
+
+def _launch(root, framework="vllm", argv=None, env=None, timeout=5, **tracelens):
+    tracelens.setdefault("tool", str(root / "tracelens_patch"))
+    return capabilities.tracelens_launch(
         framework,
         argv or [sys.executable, "-S", "-m", framework],
-        _environment(root),
+        env or _environment(root),
         root,
-        kwargs.get("timeout", 5),
+        timeout,
+        tracelens,
     )
 
 
-def _sglang(
-    root, annotation="roofline_annotations", shape=True, graph=True, graph_shape=True
-):
-    _module(
-        root,
-        "sglang.srt.server_args",
-        (
-            "from dataclasses import dataclass\n"
-            "@dataclass\nclass ServerArgs:\n"
-            + (
-                "    enable_profile_cuda_graph: bool = False\n"
-                if graph
-                else "    unrelated: bool = False\n"
-            )
-            + (
-                "    enable_shape_discovery_for_cuda_graph_profile: bool = False\n"
-                if graph and graph_shape
-                else ""
-            )
-        ),
+def test_launch_returns_validated_layer_and_passes_server_args(tmp_path):
+    _tool(tmp_path)
+    _package(tmp_path, "sglang")
+    result = _launch(
+        tmp_path,
+        "sglang",
+        [sys.executable, "-m", "sglang.launch_server", "--disable-cuda-graph"],
+        receipt="/opt/tracelens/receipt.json",
     )
-    _module(
-        root,
-        "sglang.srt.managers.io_struct",
-        (
-            "import os\n"
-            "assert os.environ['MAGPIE_PROBE_OVERLAY'] == 'selected'\n"
-            "print('framework import diagnostic')\n"
-            "class RequestBase:\n"
-            f"    {annotation}: bool = False\n"
-            + ("    shape_discovery: bool = False\n" if shape else "")
-            + "class ProfileReq(RequestBase):\n    pass\n"
-            "class ProfileReqInput(RequestBase):\n    pass\n"
-        ),
+    assert result["ready"] is True
+    assert result["layer"]["args"] == ["--enable-profile-cuda-graph"]
+    assert result["layer"]["env_prepend"] == {"PYTHONPATH": ["/tool"]}
+    [record] = _log(tmp_path)
+    assert record["command"] == "launch"
+    assert record["argv"][-3:] == ["-m", "sglang.launch_server", "--disable-cuda-graph"]
+    assert (
+        record["argv"][record["argv"].index("--receipt") + 1]
+        == "/opt/tracelens/receipt.json"
     )
 
 
-def _vllm(
-    root, capture="capture_torch_profiler_dir", style="annotations", exported=True
-):
-    names = ["detailed_trace_annotation", capture]
-    if style == "annotations":
-        body = "\n".join(f"    {name}: bool = False" for name in names)
-    elif style == "dataclass":
-        body = "\n".join(f"    {name}: bool = False" for name in names)
-    else:
-        body = f"    {style} = {dict.fromkeys(names)!r}"
-    text = (
-        "from dataclasses import dataclass\n@dataclass\n"
-        if style == "dataclass"
-        else ""
-    ) + f"class ProfilerConfig:\n{body}\n"
-    if exported:
-        _module(root, "vllm.config", text)
-    else:
-        _module(root, "vllm.config.profiler", text)
-
-
-@pytest.mark.parametrize("annotation", ["roofline_annotations", "detailed_annotations"])
-def test_sglang_request_variants_and_runtime_environment(tmp_path, annotation):
-    _sglang(tmp_path, annotation)
-    assert _probe(tmp_path, "sglang") == {
-        "annotation_field": annotation,
-        "shape_discovery": True,
-        "graph_capture": True,
-        "graph_shape_discovery": True,
-    }
-
-
-def test_sglang_allows_eager_runtime_without_graph_capabilities(tmp_path):
-    _sglang(tmp_path, graph=False)
-    result = _probe(tmp_path, "sglang")
-    assert result["graph_capture"] is False
-    assert result["graph_shape_discovery"] is False
-
-
-def test_sglang_annotations_without_shape_discovery_preserve_capabilities(tmp_path):
-    _sglang(tmp_path, "detailed_annotations", shape=False, graph_shape=False)
-    assert _probe(tmp_path, "sglang") == {
-        "annotation_field": "detailed_annotations",
-        "shape_discovery": False,
-        "graph_capture": True,
-        "graph_shape_discovery": False,
-    }
-
-
-@pytest.mark.parametrize(
-    "capture", ["capture_torch_profiler_dir", "capture_torch_profiler"]
-)
-@pytest.mark.parametrize(
-    "style", ["annotations", "dataclass", "model_fields", "__fields__"]
-)
-def test_vllm_config_field_variants(tmp_path, capture, style):
-    _vllm(tmp_path, capture, style)
-    assert _probe(tmp_path, "vllm") == {
-        "annotation_field": "detailed_trace_annotation",
-        "capture_field": capture,
-    }
-
-
-def test_vllm_profiler_submodule_and_preferred_capture_field(tmp_path):
-    _vllm(tmp_path, exported=False)
-    path = tmp_path / "vllm/config/profiler.py"
-    with path.open("a") as handle:
-        handle.write("    capture_torch_profiler: bool = False\n")
-    assert _probe(tmp_path, "vllm")["capture_field"] == "capture_torch_profiler_dir"
-
-
-def test_missing_sglang_annotation_support_reports_interpreter(tmp_path):
-    _sglang(tmp_path, "other")
-    with pytest.raises(RuntimeError) as error:
-        _probe(tmp_path, "sglang")
-    assert "roofline_annotations/detailed_annotations" in str(error.value)
-    assert sys.executable in str(error.value)
-
-
-def test_sglang_requires_frontend_and_internal_request_support(tmp_path):
-    _sglang(tmp_path)
-    with (tmp_path / "sglang/srt/managers/io_struct.py").open("a") as handle:
-        handle.write("class ProfileReqInput:\n    shape_discovery: bool = False\n")
-    with pytest.raises(RuntimeError, match="roofline_annotations/detailed_annotations"):
-        _probe(tmp_path, "sglang")
-
-
-@pytest.mark.parametrize(
-    "field", ["detailed_trace_annotation", "capture_torch_profiler_dir"]
-)
-def test_missing_vllm_capability_is_explicit(tmp_path, field):
-    _vllm(tmp_path)
-    path = tmp_path / "vllm/config.py"
-    path.write_text(path.read_text().replace(field, "unrelated"))
-    with pytest.raises(RuntimeError, match=field):
-        _probe(tmp_path, "vllm")
+def test_local_runtime_prepares_a_copy_before_launch(tmp_path):
+    _tool(tmp_path)
+    _package(tmp_path, "vllm")
+    _launch(
+        tmp_path,
+        receipt=str(tmp_path / "r.json"),
+        site=str(tmp_path / "site"),
+        prepare=True,
+    )
+    prepare, launch = _log(tmp_path)
+    assert prepare["command"] == "prepare" and launch["command"] == "launch"
+    assert prepare["argv"][prepare["argv"].index("--mode") + 1] == "copy"
+    assert prepare["argv"][prepare["argv"].index("--site") + 1] == str(
+        tmp_path / "site"
+    )
 
 
 @pytest.mark.parametrize("kind", ["absolute", "env", "env_split"])
 def test_console_script_selects_its_shebang_python(tmp_path, kind):
-    _vllm(tmp_path)
+    _tool(tmp_path)
+    _package(tmp_path, "vllm")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     interpreter = bindir / "python3"
@@ -185,128 +137,100 @@ def test_console_script_selects_its_shebang_python(tmp_path, kind):
     script.write_text(shebang + "\nraise RuntimeError('server must not be executed')\n")
     script.chmod(0o755)
     env = {**_environment(tmp_path), "PATH": "bin"}
-    result = capabilities.probe_profile_capabilities(
-        "vllm", ["vllm", "serve", "model"], env, tmp_path, 5
-    )
-    assert result["capture_field"] == "capture_torch_profiler_dir"
+    assert _launch(tmp_path, argv=["vllm", "serve", "model"], env=env)["ready"] is True
+    [record] = _log(tmp_path)
+    assert record["executable"] == str(interpreter)
+    assert record["no_site"] == (kind != "env")
 
 
 def test_console_script_import_path_matches_server(tmp_path):
+    _tool(tmp_path)
     script_root = tmp_path / "runtime"
-    _vllm(script_root)
+    _package(script_root, "vllm")
     script = script_root / "serve"
     script.write_text(
         f"#!{sys.executable} -S\nraise RuntimeError('must not execute')\n"
     )
     script.chmod(0o755)
-    env = {**os.environ, "PYTHONPATH": ""}
-    result = capabilities.probe_profile_capabilities(
-        "vllm", [str(script)], env, tmp_path, 5
-    )
-    assert result["annotation_field"] == "detailed_trace_annotation"
+    env = _environment(tmp_path, PYTHONPATH="")
+    assert _launch(tmp_path, argv=[str(script)], env=env)["ready"] is True
 
 
 def test_python_script_preserves_startup_options_and_import_path(tmp_path):
+    _tool(tmp_path)
     script_root = tmp_path / "runtime"
-    _vllm(script_root)
+    _package(script_root, "vllm")
     script = script_root / "serve.py"
     script.write_text("raise RuntimeError('must not execute')\n")
-    result = capabilities.probe_profile_capabilities(
-        "vllm",
-        [sys.executable, "-S", "-W", "ignore", str(script), "--model", "x"],
-        {**os.environ, "PYTHONPATH": ""},
+    result = _launch(
         tmp_path,
-        5,
+        argv=[sys.executable, "-S", "-W", "ignore", str(script), "--model", "x"],
+        env=_environment(tmp_path, PYTHONPATH=""),
     )
-    assert result["capture_field"] == "capture_torch_profiler_dir"
+    assert result["ready"] is True
+    [record] = _log(tmp_path)
+    assert record["no_site"] == 1
+    assert record["argv"][-3:] == [str(script), "--model", "x"]
 
 
 def test_missing_shebang_interpreter_never_falls_back_to_host(tmp_path):
-    _vllm(tmp_path)
+    _tool(tmp_path)
     script = tmp_path / "serve"
     script.write_text("#!/missing/runtime/python3\n")
     script.chmod(0o755)
     with pytest.raises(RuntimeError, match="/missing/runtime/python3"):
-        _probe(tmp_path, "vllm", [str(script)])
+        _launch(tmp_path, argv=[str(script)])
+    assert _log(tmp_path) == []
 
 
 def test_non_python_shebang_is_rejected(tmp_path):
+    _tool(tmp_path)
     script = tmp_path / "serve"
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
     with pytest.raises(RuntimeError, match="Unsupported server Python shebang"):
-        _probe(tmp_path, "vllm", [str(script)])
+        _launch(tmp_path, argv=[str(script)])
+
+
+def test_missing_tool_is_explicit(tmp_path):
+    with pytest.raises(RuntimeError, match="tracelens_patch"):
+        _launch(tmp_path, tool=str(tmp_path / "absent"))
 
 
 @pytest.mark.parametrize(
-    "code,expected",
+    "extra,expected",
     [
-        ("raise RuntimeError('framework import failed')\n", "framework import failed"),
-        ("import time\ntime.sleep(10)\n", "timed out"),
+        (
+            {
+                "STUB_OUTPUT": '{"schema": 1, "error": "vllm is not importable"}',
+                "STUB_EXIT": "4",
+            },
+            "vllm is not importable",
+        ),
+        ({"STUB_SLEEP": "10"}, "timed out"),
+        ({"STUB_OUTPUT": "not json"}, "failed"),
+        ({"STUB_OUTPUT": '{"schema": 2}'}, "schema"),
+        ({"STUB_OUTPUT": '{"schema": 1, "kind": "other"}'}, "unexpected"),
     ],
 )
-def test_probe_import_failure_and_timeout(tmp_path, code, expected):
-    _module(tmp_path, "vllm.config", code)
+def test_tool_failures_name_the_interpreter(tmp_path, extra, expected):
+    _tool(tmp_path)
     with pytest.raises(RuntimeError) as error:
-        _probe(tmp_path, "vllm", timeout=0.2)
+        _launch(tmp_path, env=_environment(tmp_path, **extra), timeout=0.5)
     assert expected in str(error.value)
     assert sys.executable in str(error.value)
 
 
-@pytest.mark.parametrize("output", ["", "MAGPIE_PROFILE_CAPABILITIES=not-json\n"])
-def test_invalid_probe_response_is_rejected(tmp_path, monkeypatch, output):
-    monkeypatch.setattr(
-        capabilities.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, output, ""),
-    )
-    with pytest.raises(RuntimeError, match="using"):
-        _probe(tmp_path, "vllm")
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"unexpected": True},
-        {"capture_field": "arbitrary"},
-        {"annotation_field": "arbitrary"},
-    ],
-)
-def test_receipt_capabilities_reject_unknown_or_unsupported_values(change):
-    value = {
-        "annotation_field": "detailed_trace_annotation",
-        "capture_field": "capture_torch_profiler",
-    }
-    with pytest.raises(ValueError):
-        capabilities.validate_profile_capabilities("vllm", {**value, **change})
-
-
-def test_receipt_capabilities_require_boolean_flags_and_all_fields():
-    value = {
-        "annotation_field": "roofline_annotations",
-        "shape_discovery": True,
-        "graph_capture": True,
-        "graph_shape_discovery": True,
-    }
-    for name in ("shape_discovery", "graph_capture", "graph_shape_discovery"):
-        with pytest.raises(ValueError):
-            capabilities.validate_profile_capabilities("sglang", {**value, name: 1})
-        with pytest.raises(ValueError, match="Missing"):
-            capabilities.validate_profile_capabilities(
-                "sglang", {key: item for key, item in value.items() if key != name}
-            )
-
-
-def test_module_imports_with_python_no_site_packages():
-    path = Path(capabilities.__file__)
+def test_modules_import_with_python_no_site_packages():
+    directory = Path(capabilities.__file__).parent
     code = (
-        "import importlib.util, sys; "
-        "spec = importlib.util.spec_from_file_location('probe', sys.argv[1]); "
-        "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
-        "print(module.__name__)"
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import agentx_profile_capabilities, tracelens_layer; print('ok')"
     )
     result = subprocess.run(
-        [sys.executable, "-S", "-c", code, str(path)], capture_output=True, text=True
+        [sys.executable, "-S", "-c", code, str(directory)],
+        capture_output=True,
+        text=True,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "probe"
+    assert result.stdout.strip() == "ok"

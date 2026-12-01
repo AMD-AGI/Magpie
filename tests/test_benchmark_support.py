@@ -4,7 +4,6 @@ import json
 import subprocess
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -22,30 +21,20 @@ from Magpie.modes.benchmark.config import (
 from Magpie.modes.benchmark.image_selector import ImageSelector
 from Magpie.modes.benchmark.result import BenchmarkResult, ResultParser
 from Magpie.modes.benchmark.tracelens_inference import (
-    SGLANG_SHAPE_DISCOVERY_FLAG,
     TraceLensInferencePipeline,
     append_flag_value_args,
     compute_steady_state_iters,
-    host_atom_supports_detailed_annotation,
-    is_tracelens_patched_sglang_image,
     resolve_tl_extension,
     trace_arch_platform_from_runner,
 )
+from Magpie.modes.benchmark import tracelens_layer, tracelens_runtime
 from Magpie.modes.benchmark.tracelens_runtime import (
-    available_tracelens_sglang_patch_versions,
-    available_tracelens_vllm_patch_versions,
+    TRACELENS_RUNTIME_DOCKERFILE,
     derive_tracelens_extension_image_tag,
     derive_tracelens_image_tag,
-    docker_image_probe,
-    docker_image_package_version,
-    infer_sglang_patch_version,
-    infer_vllm_patch_version,
     inspect_tracelens_extension_wheel,
-    is_tracelens_ready_runtime_image,
     prepare_tracelens_runtime_image,
-    resolve_tracelens_repo_path,
-    runner_type_to_gpu_type,
-    vllm_profiler_options_are_upstream,
+    resolve_tracelens_checkout,
 )
 from Magpie.modes.benchmark.workspace import WorkspaceManager
 from Magpie.utils.gpu import GPUVendor
@@ -249,39 +238,6 @@ def test_tracelens_inference_iteration_and_arg_helpers():
     assert trace_arch_platform_from_runner("r9700") == "R9700"
     assert trace_arch_platform_from_runner("gfx12") is None
     assert trace_arch_platform_from_runner("gfx1201") is None
-    assert is_tracelens_patched_sglang_image("tracelens-sglang:0.5.12")
-    assert not is_tracelens_patched_sglang_image("lmsysorg/sglang:latest")
-
-    cfg = BenchmarkConfig.from_dict(
-        {
-            "framework": "sglang",
-            "model": "demo",
-            "envs": {"TL_EXTENSION": "TraceLens_NDA"},
-        }
-    )
-    assert not TraceLensInferencePipeline(cfg)._should_enable_sglang_shape_discovery()
-
-
-def test_host_atom_detailed_annotation_detection(tmp_path, monkeypatch):
-    atom_package = tmp_path / "atom"
-    envs_file = atom_package / "utils" / "envs.py"
-    envs_file.parent.mkdir(parents=True)
-    envs_file.write_text("ATOM_ENABLE_DETAILED_ANNOTATION = False\n")
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_inference.importlib.util.find_spec",
-        lambda _name: SimpleNamespace(origin=str(atom_package / "__init__.py")),
-    )
-
-    assert host_atom_supports_detailed_annotation() is True
-
-
-def test_host_atom_detailed_annotation_detection_handles_missing_install(monkeypatch):
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_inference.importlib.util.find_spec",
-        lambda _name: None,
-    )
-
-    assert host_atom_supports_detailed_annotation() is False
 
 
 def test_tracelens_auto_selects_only_a_supported_gpu_platform():
@@ -474,42 +430,13 @@ def test_resolve_tl_extension_merges_host_and_config(monkeypatch):
     )
 
 
-def test_tracelens_runtime_image_helpers():
-    assert (
-        infer_sglang_patch_version("lmsysorg/sglang:v0.5.12-rocm720-mi35x") == "0.5.12"
-    )
-    assert (
-        infer_sglang_patch_version("lmsysorg/sglang:v0.5.13-rocm720-mi35x") == "0.5.13"
-    )
-    assert (
-        infer_sglang_patch_version(
-            "internal/sglang:rocm",
-            installed_version="0.5.13+rocm720",
-        )
-        == "0.5.13"
-    )
-    assert infer_sglang_patch_version("lmsysorg/sglang:latest") is None
-    assert infer_vllm_patch_version("vllm/vllm-openai-rocm:v0.19.1") == "v19"
-    assert infer_vllm_patch_version("vllm/vllm-openai-rocm:v0.23.0") == "v23"
-    assert (
-        infer_vllm_patch_version(
-            "internal/vllm:rocm",
-            installed_version="0.22.0+rocm722",
-        )
-        == "v22"
-    )
-    assert infer_vllm_patch_version("vllm/vllm-openai-rocm:nightly") is None
-    assert runner_type_to_gpu_type("mi355x") == "mi355"
-    assert is_tracelens_ready_runtime_image("sglang", "tracelens-sglang:0.5.12")
-    assert not is_tracelens_ready_runtime_image("vllm", "lmsysorg/sglang:v0.5.12")
-
-    tag = derive_tracelens_image_tag(
-        "sglang",
-        "lmsysorg/sglang:v0.5.12-rocm720-mi35x",
-        "mi355x",
-        "0.5.12",
-    )
-    assert tag.startswith("magpie-tracelens-sglang:0_5_12-mi355x-")
+def test_tracelens_image_tags_follow_inputs_not_framework_versions():
+    tag = derive_tracelens_image_tag("sglang", "sha256:base", "commit-a")
+    assert tag.startswith("magpie-tracelens-sglang:")
+    assert tag == derive_tracelens_image_tag("sglang", "sha256:base", "commit-a")
+    assert tag != derive_tracelens_image_tag("sglang", "sha256:other", "commit-a")
+    assert tag != derive_tracelens_image_tag("sglang", "sha256:base", "commit-b")
+    assert tag != derive_tracelens_image_tag("vllm", "sha256:base", "commit-a")
     assert derive_tracelens_extension_image_tag(
         tag,
         "abcdef0123456789",
@@ -553,193 +480,183 @@ def test_inspect_tracelens_extension_wheel_rejects_ambiguous_packages(tmp_path):
         inspect_tracelens_extension_wheel(wheel)
 
 
-def test_sglang_runtime_support_is_read_from_tracelens_checkout(tmp_path):
-    tracelens_repo = tmp_path / "TraceLens"
-    workflow_dir = tracelens_repo / "examples/custom_workflows/inference_analysis"
-    patch_root = workflow_dir / "sglang_roofline_patches"
-    (patch_root / "sglang_0_5_13").mkdir(parents=True)
-    (patch_root / "sglang_0_5_14").mkdir(parents=True)
-    (workflow_dir / "build_docker_sglang.sh").write_text(
-        "normalize_version() {\n"
-        '    case "$1" in\n'
-        "        0.5.12|v0512|0512|5.12)\n"
-        '            echo "0.5.12"\n'
-        "            ;;\n"
-        "        0.5.13|v0513|0513|5.13)\n"
-        '            echo "0.5.13"\n'
-        "            ;;\n"
-        "    esac\n"
-        "}\n"
-    )
+def _tracelens_checkout(tmp_path):
+    checkout = tmp_path / "TraceLens"
+    (checkout / "tracelens_patch").mkdir(parents=True)
+    (checkout / "tracelens_patch" / "__main__.py").write_text("")
+    return checkout
 
-    assert available_tracelens_sglang_patch_versions(tracelens_repo) == ["0.5.13"]
-    assert (
-        infer_sglang_patch_version(
-            "lmsysorg/sglang:v0.5.13-rocm720-mi35x",
-            tracelens_repo,
+
+class FakeDocker:
+    """Images that exist locally, plus every docker build Magpie runs."""
+
+    def __init__(self, monkeypatch, images=()):
+        self.images = set(images)
+        self.builds = []
+        monkeypatch.setattr(tracelens_runtime, "docker_image_exists", self.exists)
+        monkeypatch.setattr(
+            tracelens_runtime, "docker_image_id", lambda image: "sha256:base"
         )
-        == "0.5.13"
-    )
-    assert (
-        infer_sglang_patch_version(
-            "lmsysorg/sglang:v0.5.14-rocm720-mi35x",
-            tracelens_repo,
-        )
-        is None
-    )
+        monkeypatch.setattr(tracelens_runtime.subprocess, "run", self.run)
+
+    def exists(self, image):
+        return image in self.images
+
+    def run(self, cmd, **kwargs):
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a repo")
+        assert cmd[:2] == ["docker", "build"], cmd
+        build = {"cmd": cmd, "dockerfile": kwargs.get("input")}
+        if build["dockerfile"] is None:
+            context = Path(cmd[-1])
+            build["dockerfile"] = (context / "Dockerfile").read_text()
+            build["context_files"] = sorted(path.name for path in context.iterdir())
+        self.builds.append(build)
+        self.images.add(cmd[cmd.index("-t") + 1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="built\n")
 
 
-def test_vllm_runtime_support_is_read_from_tracelens_checkout(tmp_path):
-    tracelens_repo = tmp_path / "TraceLens"
-    workflow_dir = tracelens_repo / "examples/custom_workflows/inference_analysis"
-    patch_dir = workflow_dir / "vllm_patches"
-    patch_dir.mkdir(parents=True)
-    (workflow_dir / "build_docker_vllm.sh").write_text(
-        "case ${VLLM_VERSION} in\n"
-        "    v22)\n"
-        "        ;;\n"
-        "    v23)\n"
-        "        ;;\n"
-        "esac\n"
-    )
-    (patch_dir / "config_vllm_v0.23.0.patch").write_text("patch")
-    (patch_dir / "config_vllm_v0.24.0.patch").write_text("patch")
-
-    assert available_tracelens_vllm_patch_versions(tracelens_repo) == ["v23"]
-    assert (
-        infer_vllm_patch_version(
-            "vllm/vllm-openai-rocm:v0.23.0",
-            tracelens_repo,
-        )
-        == "v23"
-    )
-    assert (
-        infer_vllm_patch_version(
-            "vllm/vllm-openai-rocm:v0.24.0",
-            tracelens_repo,
-        )
-        is None
-    )
-
-
-def test_vllm_profiler_options_are_upstream_from_v026():
-    assert vllm_profiler_options_are_upstream("vllm/vllm-openai-rocm:v0.26.0")
-    assert vllm_profiler_options_are_upstream("vllm/vllm-openai-rocm:v0.27.1")
-    assert vllm_profiler_options_are_upstream(
-        "internal/vllm:rocm",
-        installed_version="0.26.1+rocm722",
-    )
-    assert not vllm_profiler_options_are_upstream("vllm/vllm-openai-rocm:v0.25.0")
-    assert not vllm_profiler_options_are_upstream("vllm/vllm-openai-rocm:nightly")
-
-
-def _upstream_vllm_config(tmp_path, monkeypatch, *, has_tracelens):
-    """Build a v0.26 vLLM config, which needs no TraceLens framework patch."""
-    tracelens_repo = tmp_path / "TraceLens"
-    (tracelens_repo / "examples/custom_workflows/inference_analysis").mkdir(
-        parents=True
-    )
-    monkeypatch.setenv("TRACELENS_REPO_PATH", str(tracelens_repo))
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_package_version",
-        lambda _image, _package: None,
-    )
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_probe",
-        lambda _image, _script: has_tracelens,
-    )
+def _runtime_config(tmp_path, framework="sglang", **tracelens):
     return BenchmarkConfig.from_dict(
         {
-            "framework": "vllm",
+            "framework": framework,
             "model": "demo",
-            "docker_image": "vllm/vllm-openai-rocm:v0.26.0",
-            "profiler": {"tracelens": {"enabled": True}},
+            "docker_image": f"example/{framework}:latest",
+            "profiler": {
+                "tracelens": {
+                    "enabled": True,
+                    "tracelens_repo_path": str(_tracelens_checkout(tmp_path)),
+                    **tracelens,
+                }
+            },
         }
     )
 
 
-@pytest.mark.parametrize(
-    "agentx,analysis_mode", [(None, "inference"), ("enable", "pytorch")]
-)
-def test_prepare_tracelens_runtime_image_skips_patch_for_upstream_vllm(
-    tmp_path,
-    monkeypatch,
-    agentx,
-    analysis_mode,
+@pytest.mark.parametrize("framework", ["sglang", "vllm", "atom"])
+def test_prepare_tracelens_runtime_image_runs_tracelens_prepare_for_any_framework(
+    tmp_path, monkeypatch, framework
 ):
-    cfg = _upstream_vllm_config(tmp_path, monkeypatch, has_tracelens=True)
-    cfg.profiler.tracelens.analysis_mode = analysis_mode
-    if agentx:
-        cfg = BenchmarkConfig.from_dict({**cfg.to_dict(), "agentx": agentx})
+    cfg = _runtime_config(tmp_path, framework)
+    docker = FakeDocker(monkeypatch)
 
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
-    )
-
-    assert result["built"] is False
-    assert result["enabled"] is True
-    assert result["framework_patch_required"] is False
-    assert result["image"] == "vllm/vllm-openai-rocm:v0.26.0"
-    assert result["reason"] == (
-        "no framework patch needed; image already has TraceLens"
-    )
-
-
-def test_prepare_tracelens_runtime_image_installs_tracelens_when_missing(
-    tmp_path,
-    monkeypatch,
-):
-    cfg = _upstream_vllm_config(tmp_path, monkeypatch, has_tracelens=False)
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda _image: False,
-    )
-    seen = {}
-
-    def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        seen["dockerfile"] = kwargs.get("input")
-        return subprocess.CompletedProcess(cmd, 0, stdout="built")
-
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        fake_run,
-    )
-
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
-    )
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
 
     assert result["built"] is True
-    assert result["framework_patch_required"] is False
-    assert result["image"].startswith("magpie-tracelens-vllm:tlonly-mi355x-")
-    assert seen["cmd"][:4] == ["docker", "build", "-f", "-"]
-    assert "FROM vllm/vllm-openai-rocm:v0.26.0" in seen["dockerfile"]
-    assert "pip install --no-cache-dir /tmp/TraceLens" in seen["dockerfile"]
+    assert result["tracelens_repo_path"] == str((tmp_path / "TraceLens").resolve())
+    assert result["image"] == derive_tracelens_image_tag(
+        framework, "sha256:base", result["tracelens_commit"]
+    )
+    [build] = docker.builds
+    assert build["dockerfile"] == TRACELENS_RUNTIME_DOCKERFILE
+    assert f"FRAMEWORK={framework}" in build["cmd"]
+    assert f"BASE_IMAGE={cfg.docker_image}" in build["cmd"]
+    assert f"TRACELENS_COMMIT={result['tracelens_commit']}" in build["cmd"]
+    assert build["cmd"][-1] == result["tracelens_repo_path"]
+    assert "prepare --framework" in build["dockerfile"]
+    assert (
+        "--mode in-place --receipt /opt/tracelens/receipt.json" in build["dockerfile"]
+    )
 
 
-def test_prepare_tracelens_runtime_image_honors_custom_overlay_tag(
+def test_prepare_tracelens_runtime_image_reuses_existing_derived_image(
     tmp_path, monkeypatch
 ):
-    cfg = _upstream_vllm_config(tmp_path, monkeypatch, has_tracelens=False)
-    cfg.profiler.tracelens.runtime_patch_image_tag = "example/custom-tracelens:latest"
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda image: image == "example/custom-tracelens:latest",
-    )
+    cfg = _runtime_config(tmp_path)
+    docker = FakeDocker(monkeypatch)
+    first = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+    second = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
 
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
-    )
+    assert first["built"] is True
+    assert second["built"] is False
+    assert second["reason"] == "derived image already exists"
+    assert second["image"] == first["image"]
+    assert len(docker.builds) == 1
 
+
+def test_prepare_tracelens_runtime_image_honors_custom_tag_and_force(
+    tmp_path, monkeypatch
+):
+    cfg = _runtime_config(
+        tmp_path, runtime_patch_image_tag="example/custom-tracelens:latest"
+    )
+    docker = FakeDocker(monkeypatch, images={"example/custom-tracelens:latest"})
+
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
     assert result["image"] == "example/custom-tracelens:latest"
     assert result["built"] is False
+
+    cfg.profiler.tracelens.runtime_patch_force_rebuild = True
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+    assert result["built"] is True
+    assert len(docker.builds) == 1
+
+
+def test_prepare_tracelens_runtime_image_without_auto_patch_keeps_base_image(
+    tmp_path, monkeypatch
+):
+    cfg = _runtime_config(tmp_path, auto_patch_runtime=False)
+    docker = FakeDocker(monkeypatch)
+
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+
+    assert result["image"] == cfg.docker_image
+    assert result["reason"] == "auto_patch_runtime=false"
+    assert result["tracelens_tool"].endswith("tracelens_patch")
+    assert docker.builds == []
+
+
+def test_prepare_tracelens_runtime_image_skips_local_runs(tmp_path, monkeypatch):
+    cfg = _runtime_config(tmp_path)
+    cfg.run_mode = "local"
+    docker = FakeDocker(monkeypatch)
+
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+
+    assert result["skipped"] is True
+    assert "run_mode=local" in result["reason"]
+    assert docker.builds == []
+
+
+def test_prepare_tracelens_runtime_image_builds_extension_overlay(
+    tmp_path, monkeypatch
+):
+    extension_wheel = (
+        tmp_path / "TraceLens_Ext-0.1.0.dev20260529+gacb7fbc6-py3-none-any 1.whl"
+    )
+    with zipfile.ZipFile(extension_wheel, "w") as archive:
+        archive.writestr("TraceLens_Ext/__init__.py", "")
+        archive.writestr(
+            "TraceLens_Ext/Agent/Analysis/utils/arch/ExampleGPU.json",
+            '{"name": "ExampleGPU"}',
+        )
+    cfg = _runtime_config(tmp_path, "vllm", extension_wheel_path=str(extension_wheel))
+    cfg.envs["TL_EXTENSION"] = "ExistingExtension"
+    docker = FakeDocker(monkeypatch)
+
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+
+    assert result["public_runtime_built"] is True
+    assert result["extension_built"] is True
+    assert result["extension_module"] == "TraceLens_Ext"
+    assert result["image"] == derive_tracelens_extension_image_tag(
+        result["public_runtime_image"], result["extension_wheel_sha256"]
+    )
+    assert cfg.envs["TL_EXTENSION"] == "ExistingExtension:TraceLens_Ext"
+    public, extension = docker.builds
+    assert public["dockerfile"] == TRACELENS_RUNTIME_DOCKERFILE
+    assert "ENV TL_EXTENSION=TraceLens_Ext" in extension["dockerfile"]
+    assert (
+        "TraceLens_Ext-0.1.0.dev20260529+gacb7fbc6-py3-none-any.whl"
+        in extension["context_files"]
+    )
+
+    docker.builds.clear()
+    docker.images.discard(result["image"])
+    again = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+    assert again["public_runtime_built"] is False
+    assert again["extension_built"] is True
+    assert len(docker.builds) == 1
 
 
 def test_tracelens_inference_prepare_sets_vllm_capture_torch_profiler_flag(tmp_path):
@@ -766,13 +683,21 @@ def test_tracelens_inference_prepare_sets_vllm_capture_torch_profiler_flag(tmp_p
         }
     )
 
-    TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
+    result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
 
     extra_args = cfg.envs["EXTRA_VLLM_ARGS"]
     assert "--profiler-config.capture_torch_profiler True" in extra_args
     assert "capture_torch_profiler_dir" not in extra_args
     assert "--profiler-config.detailed_trace_annotation True" in extra_args
     assert "--profiler-config.torch_profiler_dump_cuda_time_total False" in extra_args
+    assert result["tracelens"]["summary"] == "vllm: stub"
+    assert "layer" not in result["tracelens"]
+
+
+def _layer(**layer):
+    return tracelens_layer.validate_result(
+        {"ready": True, "summary": "", "layer": layer}
+    )["layer"]
 
 
 @pytest.mark.parametrize(
@@ -791,7 +716,9 @@ def test_tracelens_inference_keeps_caller_totals_table_setting(given):
         }
     )
 
-    TraceLensInferencePipeline(cfg)._prepare_vllm_env(cfg.envs, 256, 640)
+    TraceLensInferencePipeline(cfg)._prepare_vllm_env(
+        cfg.envs, 256, 640, _layer(), {"warnings": []}, Path("/ws")
+    )
 
     extra_args = cfg.envs["EXTRA_VLLM_ARGS"]
     assert extra_args.startswith(f"--block-size 1 {given} ")
@@ -799,45 +726,29 @@ def test_tracelens_inference_keeps_caller_totals_table_setting(given):
     assert "--profiler-config.max_iterations 256" in extra_args
 
 
-def test_prepare_tracelens_runtime_image_probes_atom_graph_capture(
-    tmp_path,
-    monkeypatch,
-):
-    tracelens_repo = tmp_path / "TraceLens"
-    (tracelens_repo / "examples/custom_workflows/inference_analysis").mkdir(
-        parents=True
-    )
-    monkeypatch.setenv("TRACELENS_REPO_PATH", str(tracelens_repo))
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_probe",
-        lambda _image, script: "ATOM_ENABLE_DETAILED_ANNOTATION" in script,
-    )
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda _image: False,
-    )
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="built"),
-    )
+def test_vllm_profiler_layer_cannot_move_magpie_window_or_output():
     cfg = BenchmarkConfig.from_dict(
-        {
-            "framework": "atom",
-            "model": "demo",
-            "docker_image": "rocm/atom:nightly-20260801",
-            "profiler": {"tracelens": {"enabled": True}},
-        }
+        {"framework": "vllm", "model": "demo", "run_mode": "local"}
+    )
+    result = {"warnings": []}
+    layer = _layer(
+        profiler_config={"max_iterations": 1, "torch_profiler_dir": "/elsewhere"},
+        profiler_config_dirs={"capture_torch_profiler_dir": "capture_traces"},
     )
 
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
+    TraceLensInferencePipeline(cfg)._prepare_vllm_env(
+        cfg.envs, 256, 640, layer, result, Path("/ws")
     )
 
-    assert result["atom_detailed_annotation"] is True
-    assert result["framework_patch_required"] is False
-    assert result["image"].startswith("magpie-tracelens-atom:tlonly-mi355x-")
+    extra_args = cfg.envs["EXTRA_VLLM_ARGS"]
+    assert "--profiler-config.max_iterations 256" in extra_args
+    assert "--profiler-config.max_iterations 1" not in extra_args
+    assert "/elsewhere" not in extra_args
+    assert (
+        "--profiler-config.capture_torch_profiler_dir /ws/torch_trace/capture_traces"
+        in extra_args
+    )
+    assert len(result["warnings"]) == 2
 
 
 def _atom_config(tmp_path):
@@ -859,13 +770,10 @@ def _atom_config(tmp_path):
     )
 
 
-def test_tracelens_inference_prepare_enables_atom_graph_capture(tmp_path):
+def test_tracelens_inference_prepare_applies_atom_layer(tmp_path):
     cfg = _atom_config(tmp_path)
 
-    result = TraceLensInferencePipeline(cfg).prepare(
-        tmp_path / "workspace",
-        runtime={"atom_detailed_annotation": True},
-    )
+    result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
 
     assert cfg.envs["ATOM_PROFILER_MORE"] == "1"
     assert cfg.envs["ATOM_ENABLE_DETAILED_ANNOTATION"] == "1"
@@ -876,69 +784,16 @@ def test_tracelens_inference_prepare_enables_atom_graph_capture(tmp_path):
     assert bench_lib.read_text(encoding="utf-8") == 'num_prompts="$max_concurrency"\n'
 
 
-def test_tracelens_inference_prepare_warns_for_atom_without_graph_capture(tmp_path):
+def test_tracelens_inference_prepare_keeps_user_args_and_env(tmp_path):
     cfg = _atom_config(tmp_path)
+    cfg.envs["EXTRA_ATOM_ARGS"] = "--kv_cache_dtype fp8 --mark_trace"
+    cfg.envs["ATOM_PROFILER_MORE"] = "0"
 
-    result = TraceLensInferencePipeline(cfg).prepare(
-        tmp_path / "workspace",
-        runtime={"atom_detailed_annotation": False},
-    )
+    result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
 
-    assert cfg.envs["ATOM_PROFILER_MORE"] == "1"
-    assert "ATOM_ENABLE_DETAILED_ANNOTATION" not in cfg.envs
-    # --mark-trace is stock ATOM, so it stays even without the annotation patch.
-    assert "--mark-trace" in cfg.envs["EXTRA_ATOM_ARGS"]
-    assert any("2026-07-22" in warning for warning in result["warnings"])
-
-
-def test_tracelens_inference_prepare_does_not_duplicate_atom_mark_trace(tmp_path):
-    cfg = _atom_config(tmp_path)
-    cfg.envs["EXTRA_ATOM_ARGS"] = "--kv_cache_dtype fp8 --mark-trace"
-
-    TraceLensInferencePipeline(cfg).prepare(
-        tmp_path / "workspace",
-        runtime={"atom_detailed_annotation": True},
-    )
-
-    assert cfg.envs["EXTRA_ATOM_ARGS"].count("--mark-trace") == 1
-
-
-def test_tracelens_inference_prepare_probes_local_atom_when_runtime_unknown(
-    tmp_path, monkeypatch
-):
-    cfg = _atom_config(tmp_path)
-    cfg.run_mode = "local"
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_inference.host_atom_supports_detailed_annotation",
-        lambda: True,
-    )
-
-    TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
-
-    assert cfg.envs["ATOM_ENABLE_DETAILED_ANNOTATION"] == "1"
-
-
-def test_tracelens_inference_prepare_probes_docker_atom_when_runtime_unknown(
-    tmp_path, monkeypatch
-):
-    cfg = _atom_config(tmp_path)
-    cfg.docker_image = "example/atom:latest"
-    seen = {}
-
-    def probe(image, script):
-        seen.update(image=image, script=script)
-        return True
-
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_inference.docker_image_probe",
-        probe,
-    )
-
-    TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
-
-    assert seen["image"] == "example/atom:latest"
-    assert "ATOM_ENABLE_DETAILED_ANNOTATION" in seen["script"]
-    assert cfg.envs["ATOM_ENABLE_DETAILED_ANNOTATION"] == "1"
+    assert cfg.envs["EXTRA_ATOM_ARGS"] == "--kv_cache_dtype fp8 --mark_trace"
+    assert cfg.envs["ATOM_PROFILER_MORE"] == "0"
+    assert any("ATOM_PROFILER_MORE" in warning for warning in result["warnings"])
 
 
 def test_tracelens_inference_resolves_atom_rank0_trace_and_capture_folder(tmp_path):
@@ -1017,348 +872,296 @@ def test_tracelens_inference_capture_folder_falls_back_to_flat_layout(tmp_path):
     )
 
 
-def test_docker_image_package_version_reads_importlib_metadata(monkeypatch):
-    seen = {}
+STUB_TOOL = r"""
+import json, sys
+from pathlib import Path
+here = Path(__file__).parent
+with (here / "calls.jsonl").open("a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+if sys.argv[1] == "prepare":
+    receipt = Path(sys.argv[sys.argv.index("--receipt") + 1])
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text("{}")
+    print(json.dumps({"schema": 1, "summary": "prepared"}))
+else:
+    print((here / "launch.json").read_text())
+"""
 
-    def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        seen["kwargs"] = kwargs
-        return subprocess.CompletedProcess(cmd, 0, stdout="0.22.0+rocm722\n")
 
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        fake_run,
+def _stub_tool(tmp_path, ready=True, schema=1):
+    checkout = tmp_path / "TraceLens"
+    tool = checkout / "tracelens_patch"
+    tool.mkdir(parents=True)
+    (tool / "__main__.py").write_text(STUB_TOOL)
+    (tool / "launch.json").write_text(
+        json.dumps(
+            {
+                "schema": schema,
+                "kind": "tracelens_patch.launch",
+                "ready": ready,
+                "summary": "sglang 0.5.18: stub",
+                "degraded": [] if ready else ["detailed annotations: not supported"],
+                "layer": {"env": {"SGLANG_PROFILE_WITH_STACK": "True"}},
+            }
+        )
     )
+    return tool
 
-    assert docker_image_package_version("internal/vllm:latest", "vllm") == (
-        "0.22.0+rocm722"
-    )
-    assert seen["cmd"][:6] == [
-        "docker",
-        "run",
-        "--rm",
-        "--entrypoint",
-        "python3",
-        "internal/vllm:latest",
+
+def _calls(tool):
+    return [
+        json.loads(line) for line in (tool / "calls.jsonl").read_text().splitlines()
     ]
-    assert "importlib.metadata" in seen["cmd"][7]
-    assert seen["cmd"][8] == "vllm"
-    assert seen["kwargs"]["timeout"] == 120
 
 
-@pytest.mark.parametrize(
-    ("completed", "expected"),
-    [
-        (subprocess.CompletedProcess([], 0, stdout="noise\nTrue\n"), True),
-        (subprocess.CompletedProcess([], 0, stdout="False\n"), False),
-        (subprocess.CompletedProcess([], 2, stdout="True\n"), False),
-        (None, False),
-    ],
-)
-def test_docker_image_probe_interprets_probe_result(monkeypatch, completed, expected):
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime._run_python_in_image",
-        lambda *_args: completed,
-    )
-
-    assert docker_image_probe("example/image:latest", "print(True)") is expected
-
-
-def test_docker_image_probe_handles_docker_errors(monkeypatch):
-    def fail(*_args, **_kwargs):
-        raise OSError("docker unavailable")
-
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        fail,
-    )
-
-    assert docker_image_probe("example/image:latest", "print(True)") is False
-
-
-def test_resolve_tracelens_repo_path_clones_main_when_unconfigured(
-    tmp_path,
-    monkeypatch,
-):
-    cache_path = tmp_path / "cache" / "magpie" / "TraceLens"
-    clone_calls = []
-
-    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
-    monkeypatch.delenv("TRACELENS_PATH", raising=False)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-
-    def fake_run(cmd, **kwargs):
-        clone_calls.append((cmd, kwargs))
-        checkout = Path(cmd[-1])
-        (checkout / "examples/custom_workflows/inference_analysis").mkdir(parents=True)
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        fake_run,
-    )
-
-    assert resolve_tracelens_repo_path() == cache_path.resolve()
-    assert clone_calls[0][0][:7] == [
-        "git",
-        "clone",
-        "--depth",
-        "1",
-        "--branch",
-        "main",
-        "https://github.com/AMD-AGI/TraceLens.git",
-    ]
-    assert clone_calls[0][1]["timeout"] == 300
-
-
-def test_resolve_tracelens_repo_path_does_not_clone_for_invalid_explicit_path(
-    tmp_path,
-    monkeypatch,
-):
-    configured_path = tmp_path / "invalid-tracelens"
-
-    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
-    monkeypatch.delenv("TRACELENS_PATH", raising=False)
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        lambda *args, **kwargs: pytest.fail("git clone must not run"),
-    )
-
-    with pytest.raises(RuntimeError, match="path is invalid"):
-        resolve_tracelens_repo_path(str(configured_path))
-
-
-def test_prepare_tracelens_runtime_image_reuses_existing_derived_image(
-    tmp_path,
-    monkeypatch,
-):
-    tracelens_repo = tmp_path / "TraceLens"
-    workflow_dir = tracelens_repo / "examples/custom_workflows/inference_analysis"
-    workflow_dir.mkdir(parents=True)
-    (workflow_dir / "build_docker_sglang.sh").write_text(
-        "normalize_version() {\n"
-        '    case "$1" in\n'
-        "        0.5.12|v0512|0512|5.12)\n"
-        '            echo "0.5.12"\n'
-        "            ;;\n"
-        "    esac\n"
-        "}\n"
-    )
-    (workflow_dir / "sglang_roofline_patches" / "sglang_0_5_12").mkdir(parents=True)
-    monkeypatch.setenv("TRACELENS_REPO_PATH", str(tracelens_repo))
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda _image: True,
-    )
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_package_version",
-        lambda _image, _package: None,
-    )
-
-    cfg = BenchmarkConfig.from_dict(
+def _local_sglang_config(tmp_path, **tracelens):
+    return BenchmarkConfig.from_dict(
         {
             "framework": "sglang",
             "model": "demo",
-            "docker_image": "lmsysorg/sglang:v0.5.12-rocm720-mi35x",
-            "profiler": {"tracelens": {"enabled": True}},
+            "run_mode": "local",
+            "envs": {"EXTRA_SGLANG_ARGS": "--tp 8"},
+            "profiler": {"tracelens": {"enabled": True, **tracelens}},
         }
     )
 
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
+
+@pytest.mark.real_tracelens_launch
+def test_tracelens_launch_prepares_a_local_site_then_asks_for_the_layer(tmp_path):
+    tool = _stub_tool(tmp_path)
+    cfg = _local_sglang_config(tmp_path)
+    workspace = tmp_path / "workspace"
+
+    tracelens, base_env = TraceLensInferencePipeline(cfg)._tracelens_launch(
+        workspace, {"tracelens_tool": str(tool)}
     )
 
-    assert result["built"] is False
-    assert result["reason"] == "derived image already exists"
-    assert result["image"].startswith("magpie-tracelens-sglang:0_5_12-mi355x-")
+    state = workspace / "tracelens"
+    prepare, launch = _calls(tool)
+    assert prepare == [
+        "prepare",
+        "--framework",
+        "sglang",
+        "--mode",
+        "copy",
+        "--site",
+        str(state / "site"),
+        "--receipt",
+        str(state / "receipt.json"),
+    ]
+    assert launch == [
+        "launch",
+        "--framework",
+        "sglang",
+        "--receipt",
+        str(state / "receipt.json"),
+        "--",
+        "--tp",
+        "8",
+    ]
+    assert tracelens["layer"]["env"] == {"SGLANG_PROFILE_WITH_STACK": "True"}
+    assert json.loads((state / "launch.json").read_text())["summary"] == (
+        "sglang 0.5.18: stub"
+    )
+    assert "PATH" in base_env
 
 
-def test_prepare_tracelens_runtime_image_prefers_installed_package_version(
-    tmp_path,
-    monkeypatch,
-):
-    tracelens_repo = tmp_path / "TraceLens"
-    workflow_dir = tracelens_repo / "examples/custom_workflows/inference_analysis"
-    patch_dir = workflow_dir / "vllm_patches"
-    patch_dir.mkdir(parents=True)
-    (workflow_dir / "build_docker_vllm.sh").write_text(
-        "case ${VLLM_VERSION} in\n" "    v22)\n" "        ;;\n" "esac\n"
-    )
-    (patch_dir / "config_vllm_v0.22.0.patch").write_text("patch")
-    monkeypatch.setenv("TRACELENS_REPO_PATH", str(tracelens_repo))
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda _image: True,
-    )
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_package_version",
-        lambda _image, package: "0.22.0+rocm722" if package == "vllm" else None,
+@pytest.mark.real_tracelens_launch
+def test_tracelens_launch_without_auto_patch_only_asks_for_the_layer(tmp_path):
+    tool = _stub_tool(tmp_path)
+    cfg = _local_sglang_config(tmp_path, auto_patch_runtime=False)
+
+    TraceLensInferencePipeline(cfg)._tracelens_launch(
+        tmp_path / "workspace", {"tracelens_tool": str(tool)}
     )
 
+    [launch] = _calls(tool)
+    assert launch == ["launch", "--framework", "sglang", "--", "--tp", "8"]
+
+
+@pytest.mark.real_tracelens_launch
+def test_tracelens_launch_require_ready(tmp_path):
+    tool = _stub_tool(tmp_path, ready=False)
+    runtime = {"tracelens_tool": str(tool)}
+    lenient = _local_sglang_config(tmp_path, auto_patch_runtime=False)
+    tracelens, _ = TraceLensInferencePipeline(lenient)._tracelens_launch(
+        tmp_path / "lenient", runtime
+    )
+    assert tracelens["ready"] is False
+
+    strict = _local_sglang_config(
+        tmp_path, auto_patch_runtime=False, require_ready=True
+    )
+    with pytest.raises(RuntimeError, match="detailed annotations: not supported"):
+        TraceLensInferencePipeline(strict)._tracelens_launch(
+            tmp_path / "strict", runtime
+        )
+
+
+@pytest.mark.real_tracelens_launch
+def test_tracelens_launch_rejects_another_schema(tmp_path):
+    tool = _stub_tool(tmp_path, schema=2)
+    cfg = _local_sglang_config(tmp_path, auto_patch_runtime=False)
+    with pytest.raises(RuntimeError, match="schema 2"):
+        TraceLensInferencePipeline(cfg)._tracelens_launch(
+            tmp_path / "workspace", {"tracelens_tool": str(tool)}
+        )
+
+
+@pytest.mark.real_tracelens_launch
+def test_tracelens_launch_in_docker_reads_the_image_receipt(tmp_path, monkeypatch):
     cfg = BenchmarkConfig.from_dict(
         {
             "framework": "vllm",
             "model": "demo",
-            "docker_image": "internal/vllm-rocm:latest",
+            "docker_image": "magpie-tracelens-vllm:abc",
+            "envs": {"EXTRA_VLLM_ARGS": "--enforce-eager"},
             "profiler": {"tracelens": {"enabled": True}},
         }
     )
-
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
-    )
-
-    assert result["built"] is False
-    assert result["patch_version"] == "v22"
-    assert result["patch_version_source"] == "package"
-    assert result["runtime_package_version"] == "0.22.0+rocm722"
-    assert result["image"].startswith("magpie-tracelens-vllm:v22-mi355x-")
-
-
-def test_prepare_tracelens_runtime_image_builds_extension_overlay(
-    tmp_path,
-    monkeypatch,
-):
-    tracelens_repo = tmp_path / "TraceLens"
-    workflow_dir = tracelens_repo / "examples/custom_workflows/inference_analysis"
-    patch_dir = workflow_dir / "vllm_patches"
-    patch_dir.mkdir(parents=True)
-    (workflow_dir / "build_docker_vllm.sh").write_text(
-        "case ${VLLM_VERSION} in\n" "    v21)\n" "        ;;\n" "esac\n"
-    )
-    (patch_dir / "config_vllm_v0.21.0.patch").write_text("patch")
-
-    extension_wheel = (
-        tmp_path / "TraceLens_Ext-0.1.0.dev20260529+gacb7fbc6-py3-none-any 1.whl"
-    )
-    with zipfile.ZipFile(extension_wheel, "w") as archive:
-        archive.writestr("TraceLens_Ext/__init__.py", "")
-        archive.writestr(
-            "TraceLens_Ext/Agent/Analysis/utils/arch/ExampleGPU.json",
-            '{"name": "ExampleGPU"}',
-        )
-
-    monkeypatch.setenv("TRACELENS_REPO_PATH", str(tracelens_repo))
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda _image: False,
-    )
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_package_version",
-        lambda _image, _package: None,
-    )
-
-    calls = []
+    seen = []
 
     def fake_run(cmd, **kwargs):
-        call = {"cmd": cmd, "kwargs": kwargs}
-        if cmd[:2] == ["docker", "build"]:
-            build_context = Path(cmd[-1])
-            call["dockerfile"] = (build_context / "Dockerfile").read_text()
-            call["context_files"] = sorted(
-                path.name for path in build_context.iterdir()
-            )
-        calls.append(call)
-        return subprocess.CompletedProcess(cmd, 0, stdout="built\n")
-
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        fake_run,
-    )
-
-    cfg = BenchmarkConfig.from_dict(
-        {
-            "framework": "vllm",
-            "model": "demo",
-            "docker_image": "vllm/vllm-openai-rocm:v0.21.0",
-            "envs": {"TL_EXTENSION": "ExistingExtension"},
-            "profiler": {
-                "tracelens": {
-                    "enabled": True,
-                    "extension_wheel_path": str(extension_wheel),
-                }
-            },
+        seen.append(cmd)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='["PATH=/usr/bin"]')
+        launch = {
+            "schema": 1,
+            "kind": "tracelens_patch.launch",
+            "ready": True,
+            "summary": "vllm",
+            "layer": {},
         }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(launch))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    tracelens, base_env = TraceLensInferencePipeline(cfg)._tracelens_launch(
+        tmp_path / "workspace", {"tracelens_tool": "/src/TraceLens/tracelens_patch"}
     )
 
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=cfg.docker_image,
-        runner_type="mi355x",
-    )
-
-    assert result["built"] is True
-    assert result["public_runtime_built"] is True
-    assert result["extension_built"] is True
-    assert result["extension_module"] == "TraceLens_Ext"
-    assert result["image"].endswith(f"-ext-{result['extension_wheel_sha256'][:12]}")
-    assert cfg.envs["TL_EXTENSION"] == "ExistingExtension:TraceLens_Ext"
-    assert calls[0]["cmd"][0] == "bash"
-    assert calls[1]["cmd"][:2] == ["docker", "build"]
-    assert "ENV TL_EXTENSION=TraceLens_Ext" in calls[1]["dockerfile"]
+    assert base_env == {"PATH": "/usr/bin"}
+    assert tracelens["ready"] is True
+    launch = next(cmd for cmd in seen if cmd[:2] == ["docker", "run"])
+    assert launch[launch.index("--network") + 1] == "none"
     assert (
-        "TraceLens_Ext-0.1.0.dev20260529+gacb7fbc6-py3-none-any.whl"
-        in calls[1]["context_files"]
+        "/src/TraceLens/tracelens_patch:/opt/tracelens/tool/tracelens_patch:ro"
+        in launch
     )
+    assert launch[launch.index("magpie-tracelens-vllm:abc") + 1 :] == [
+        "/opt/tracelens/tool/tracelens_patch",
+        "launch",
+        "--framework",
+        "vllm",
+        "--receipt",
+        "/opt/tracelens/receipt.json",
+        "--",
+        "--enforce-eager",
+    ]
 
 
-def test_prepare_tracelens_runtime_image_overlays_ready_image(
-    tmp_path,
-    monkeypatch,
-):
-    extension_wheel = tmp_path / "Custom_Ext-1.0-py3-none-any.whl"
-    with zipfile.ZipFile(extension_wheel, "w") as archive:
-        archive.writestr("Custom_Ext/__init__.py", "")
-        archive.writestr(
-            "Custom_Ext/Agent/Analysis/utils/agent_extension.py",
-            "",
-        )
-
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.docker_image_exists",
-        lambda _image: False,
-    )
+def _git_checkout_stub(monkeypatch, commit="c" * 40):
+    """Fake git: ``fetch`` makes the checkout contain tracelens_patch."""
     calls = []
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="built\n")
+        assert cmd[0] == "git", cmd
+        path = Path(cmd[2])
+        if cmd[3] == "fetch":
+            (path / "tracelens_patch").mkdir(parents=True, exist_ok=True)
+            (path / "tracelens_patch" / "__main__.py").write_text("")
+        if cmd[3] == "init":
+            (path / ".git").mkdir()
+        stdout = commit if cmd[3:5] == ["rev-parse", "HEAD"] else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(
-        "Magpie.modes.benchmark.tracelens_runtime.subprocess.run",
-        fake_run,
-    )
+    monkeypatch.setattr(tracelens_runtime.subprocess, "run", fake_run)
+    monkeypatch.setattr(tracelens_runtime, "_SYNCED", {})
+    return calls
 
-    base_image = "magpie-tracelens-vllm:v21-mi355x-public"
-    cfg = BenchmarkConfig.from_dict(
-        {
-            "framework": "vllm",
-            "model": "demo",
-            "docker_image": base_image,
-            "profiler": {
-                "tracelens": {
-                    "enabled": True,
-                    "extension_wheel_path": str(extension_wheel),
-                }
-            },
+
+def test_resolve_tracelens_checkout_syncs_the_cache_to_the_ref(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
+    monkeypatch.delenv("TRACELENS_PATH", raising=False)
+    monkeypatch.delenv("TRACELENS_REPO_URL", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    calls = _git_checkout_stub(monkeypatch)
+    cache_path = (tmp_path / "cache" / "magpie" / "TraceLens").resolve()
+
+    checkout = resolve_tracelens_checkout(ref="feat/tracelens-patch-cli")
+
+    assert checkout.path == cache_path
+    assert checkout.commit == "c" * 40
+    assert checkout.source == "cache@feat/tracelens-patch-cli"
+    commands = [cmd[3:] for cmd in calls]
+    assert [
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/AMD-AGI/TraceLens.git",
+    ] in commands
+    assert [
+        "fetch",
+        "--quiet",
+        "--depth",
+        "1",
+        "origin",
+        "feat/tracelens-patch-cli",
+    ] in commands
+    assert ["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"] in commands
+
+    calls.clear()
+    assert resolve_tracelens_checkout(ref="feat/tracelens-patch-cli") is checkout
+    assert calls == []
+
+
+def test_resolve_tracelens_checkout_uses_an_explicit_path_as_is(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
+    monkeypatch.delenv("TRACELENS_PATH", raising=False)
+    calls = _git_checkout_stub(monkeypatch, commit="d" * 40)
+    configured = _tracelens_checkout(tmp_path)
+
+    checkout = resolve_tracelens_checkout(str(configured), ref="ignored")
+
+    assert checkout.path == configured.resolve()
+    assert checkout.commit == "d" * 40
+    assert checkout.source == "configured"
+    assert not any("fetch" in cmd for cmd in calls)
+
+
+def test_resolve_tracelens_checkout_marks_local_changes(tmp_path, monkeypatch):
+    configured = _tracelens_checkout(tmp_path)
+    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
+    monkeypatch.delenv("TRACELENS_PATH", raising=False)
+
+    def fake_run(cmd, **kwargs):
+        outputs = {
+            "rev-parse": "e" * 40,
+            "status": " M tracelens_patch/cli.py",
+            "diff": "+x",
         }
+        return subprocess.CompletedProcess(cmd, 0, stdout=outputs.get(cmd[3], ""))
+
+    monkeypatch.setattr(tracelens_runtime.subprocess, "run", fake_run)
+
+    commit = resolve_tracelens_checkout(str(configured)).commit
+    assert commit.startswith("e" * 40 + "-dirty-")
+
+
+def test_resolve_tracelens_checkout_rejects_a_checkout_without_the_tool(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
+    monkeypatch.delenv("TRACELENS_PATH", raising=False)
+    monkeypatch.setattr(
+        tracelens_runtime.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("git must not run"),
     )
 
-    result = prepare_tracelens_runtime_image(
-        cfg,
-        base_image=base_image,
-        runner_type="mi355x",
-    )
-
-    assert result["public_runtime_built"] is False
-    assert result["extension_built"] is True
-    assert result["public_runtime_image"] == base_image
-    assert result["extension_module"] == "Custom_Ext"
-    assert calls[0][:2] == ["docker", "build"]
+    with pytest.raises(RuntimeError, match="has no tracelens_patch/"):
+        resolve_tracelens_checkout(str(tmp_path / "old-tracelens"))
 
 
 def test_tracelens_inference_prepare_patches_and_restores(tmp_path):
@@ -1404,16 +1207,17 @@ def test_tracelens_inference_prepare_patches_and_restores(tmp_path):
     assert result["delay_iterations"] == 6016
     assert 'num_prompts="$num_prompts"' in benchmark_lib.read_text(encoding="utf-8")
     patched_serving = benchmark_serving.read_text(encoding="utf-8")
-    assert '"shape_discovery": True' in patched_serving
     assert '"detailed_annotations": True' in patched_serving
+    assert '"record_shapes": True' in patched_serving
     assert '"start_step": 6016' in patched_serving
     assert '"num_steps": 256' in patched_serving
     assert cfg.envs["SGLANG_PROFILE_WITH_STACK"] == "True"
     assert cfg.envs["SGLANG_PROFILE_RECORD_SHAPES"] == "True"
     assert cfg.envs["SGLANG_GRAPH_BATCH_CAPTURE"] == "True"
     assert "SGLANG_PROFILE_RECORD_SHAPE" not in cfg.envs
+    assert cfg.envs["TRACELENS_SHAPE_DISCOVERY"] == "1"
+    assert cfg.envs["PYTHONPATH"] == "/opt/tracelens/tools/kernel_shape_tool"
     assert "--enable-profile-cuda-graph" in cfg.envs["EXTRA_SGLANG_ARGS"]
-    assert SGLANG_SHAPE_DISCOVERY_FLAG not in cfg.envs["EXTRA_SGLANG_ARGS"]
 
     restore = pipeline.restore()
 
@@ -1423,46 +1227,53 @@ def test_tracelens_inference_prepare_patches_and_restores(tmp_path):
     assert "detailed_annotations" not in benchmark_serving.read_text(encoding="utf-8")
 
 
-def test_tracelens_inference_prepare_enables_sglang_shape_discovery_for_patched_image(
-    tmp_path,
-):
+def test_tracelens_inference_sglang_request_keeps_magpie_window(tmp_path, monkeypatch):
     inferencex = tmp_path / "InferenceX"
     bench_dir = inferencex / "benchmarks"
     serving_dir = inferencex / "utils" / "bench_serving"
     bench_dir.mkdir(parents=True)
     serving_dir.mkdir(parents=True)
-
-    (bench_dir / "benchmark_lib.sh").write_text(
-        'if [[ "${PROFILE:-}" == "1" ]]; then\n'
-        '    num_prompts="$max_concurrency"\n'
-        "fi\n",
-        encoding="utf-8",
-    )
-    (serving_dir / "benchmark_serving.py").write_text(
+    (bench_dir / "benchmark_lib.sh").write_text('num_prompts="$max_concurrency"\n')
+    serving = serving_dir / "benchmark_serving.py"
+    serving.write_text(
         'extra_body={"num_steps": 1, "merge_profiles": True, '
         '"profile_by_stage": True},\n',
-        encoding="utf-8",
     )
-
     cfg = BenchmarkConfig.from_dict(
         {
             "framework": "sglang",
             "model": "demo",
-            "docker_image": "tracelens-sglang:0.5.12-mi355-fix",
             "inferencex_path": str(inferencex),
-            "envs": {
-                "CONC": 64,
-                "OSL": 1024,
-                "RANDOM_RANGE_RATIO": 1,
-            },
+            "envs": {"CONC": 64, "OSL": 1024, "RANDOM_RANGE_RATIO": 1},
             "profiler": {"tracelens": {"enabled": True}},
         }
     )
+    tracelens = tracelens_layer.validate_result(
+        {
+            "ready": True,
+            "summary": "stub",
+            "layer": {
+                "profile_request": {"roofline_annotations": True, "num_steps": 1}
+            },
+        }
+    )
+    monkeypatch.setattr(
+        TraceLensInferencePipeline,
+        "_tracelens_launch",
+        lambda self, workspace, runtime=None: (tracelens, {}),
+    )
 
-    result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
+    pipeline = TraceLensInferencePipeline(cfg)
+    pipeline.prepare(tmp_path / "workspace")
 
-    assert SGLANG_SHAPE_DISCOVERY_FLAG in cfg.envs["EXTRA_SGLANG_ARGS"]
-    assert SGLANG_SHAPE_DISCOVERY_FLAG in result["env_updates"]["EXTRA_SGLANG_ARGS"]
+    patched = serving.read_text()
+    assert '"roofline_annotations": True' in patched
+    assert '"num_steps": 256' in patched
+    assert '"num_steps": 1,' not in patched
+    assert "detailed_annotations" not in patched
+
+    pipeline.restore()
+    assert "roofline_annotations" not in serving.read_text()
 
 
 def test_tracelens_inference_sglang_step_marker_fallback(tmp_path):

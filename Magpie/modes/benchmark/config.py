@@ -182,11 +182,15 @@ class TraceLensConfig:
         analysis_stages: Inference stages to analyze. Accepts "all" or any
             combination of "prefilldecode"/"mixed", "decode", and "prefill".
         cli_timeout_seconds: Timeout for each TraceLens CLI postprocess command.
-        auto_patch_runtime: Build a TraceLens-ready Docker image from supported
-            official vLLM/SGLang images when needed.
-        tracelens_repo_path: Path to a public TraceLens source checkout used
-            for runtime image patching. Defaults to $TRACELENS_REPO_PATH or
-            common sibling checkout locations.
+        auto_patch_runtime: Derive a TraceLens-ready Docker image by running
+            TraceLens's ``tracelens_patch prepare`` in the serving image.
+            TraceLens decides what each framework version needs.
+        tracelens_repo_path: Path to a TraceLens source checkout. Defaults to
+            $TRACELENS_REPO_PATH, then a cached clone at ``tracelens_ref``.
+        tracelens_ref: Branch, tag or commit of TraceLens to use when Magpie
+            manages the cached clone (default: main).
+        require_ready: Fail before the server starts when TraceLens reports
+            that this runtime cannot produce the detail it needs.
         extension_wheel_path: Optional local TraceLens extension wheel to install
             as a final layer on the TraceLens-ready runtime image.
         runtime_patch_image_tag: Optional Docker tag for the derived image.
@@ -206,6 +210,8 @@ class TraceLensConfig:
     cli_timeout_seconds: int = 1800
     auto_patch_runtime: bool = True
     tracelens_repo_path: Optional[str] = None
+    tracelens_ref: str = "main"
+    require_ready: bool = False
     extension_wheel_path: Optional[str] = None
     runtime_patch_image_tag: Optional[str] = None
     runtime_patch_force_rebuild: bool = False
@@ -326,6 +332,8 @@ class TraceLensConfig:
             "cli_timeout_seconds": self.cli_timeout_seconds,
             "auto_patch_runtime": self.auto_patch_runtime,
             "tracelens_repo_path": self.tracelens_repo_path,
+            "tracelens_ref": self.tracelens_ref,
+            "require_ready": self.require_ready,
             "extension_wheel_path": self.extension_wheel_path,
             "runtime_patch_image_tag": self.runtime_patch_image_tag,
             "runtime_patch_force_rebuild": self.runtime_patch_force_rebuild,
@@ -358,6 +366,8 @@ class TraceLensConfig:
             cli_timeout_seconds=int(data.get("cli_timeout_seconds", 1800)),
             auto_patch_runtime=bool(data.get("auto_patch_runtime", True)),
             tracelens_repo_path=data.get("tracelens_repo_path"),
+            tracelens_ref=str(data.get("tracelens_ref") or "main"),
+            require_ready=bool(data.get("require_ready", False)),
             extension_wheel_path=data.get("extension_wheel_path"),
             runtime_patch_image_tag=data.get("runtime_patch_image_tag"),
             runtime_patch_force_rebuild=bool(

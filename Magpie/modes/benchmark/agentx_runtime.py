@@ -250,7 +250,7 @@ def _run_profiled_client(
             trace_dir=trace_dir,
             settings={
                 **request["profile"],
-                "capabilities": spec["torch_profiler"].get("capabilities"),
+                "tracelens": spec["torch_profiler"].get("tracelens"),
             },
             expected_ranks=request["profile_ranks"],
             phase_timeout_seconds=max(0.001, deadline - time.monotonic()),
@@ -791,28 +791,36 @@ def _execute_local(request: dict[str, Any]) -> dict[str, Any]:
         )
         if (request.get("profile") or {}).get("detailed_annotations"):
             if __package__:
-                from .agentx_profile_capabilities import probe_profile_capabilities
+                from . import tracelens_layer
+                from .agentx_profile_capabilities import tracelens_launch
             else:
-                from agentx_profile_capabilities import probe_profile_capabilities
+                import tracelens_layer
+                from agentx_profile_capabilities import tracelens_launch
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("AgentX annotation probe exceeded startup deadline")
-            capabilities = probe_profile_capabilities(
+                raise TimeoutError("AgentX TraceLens launch exceeded startup deadline")
+            tracelens = tracelens_launch(
                 spec["framework"],
                 argv,
                 server_env,
                 root,
                 remaining,
+                request.get("tracelens") or {},
             )
+            (workspace / "tracelens_launch.json").write_text(
+                json.dumps(tracelens, indent=2) + "\n", encoding="utf-8"
+            )
+            tracelens_layer.require_ready(tracelens, "AgentX detailed annotations")
             spec = profile_server_spec(
                 _validate_spec(request.get("base_server_spec")),
                 request["profile"],
                 workspace,
                 spec["torch_profiler"]["capture_id"],
-                capabilities=capabilities,
+                tracelens=tracelens,
                 launch_overrides=request.get("overrides"),
             )
             server_env.update(spec.get("env", {}))
+            tracelens_layer.prepend_env(server_env, tracelens["layer"])
             argv, server_env, _evidence = prepare_server_launch(
                 spec["argv"],
                 server_env,
@@ -930,6 +938,9 @@ def _docker_command(
     )
     if model_path and Path(model_path).is_dir():
         mounts[str(Path(model_path).resolve())] = "ro"
+    tool = (request.get("tracelens") or {}).get("tool")
+    if tool and Path(tool).is_dir():
+        mounts[str(Path(tool).resolve())] = "ro"
     cache = request.get("hf_cache_path")
     if cache and Path(cache).is_dir():
         mounts[str(Path(cache).resolve())] = "rw"
@@ -1020,6 +1031,28 @@ def _execute_docker(request, *, image: str, runner_type: str) -> dict[str, Any]:
     return outcome
 
 
+def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
+    """Where the worker finds TraceLens's tool, receipt and patched copy."""
+    from .tracelens_layer import IMAGE_RECEIPT
+    from .tracelens_runtime import resolve_tracelens_checkout
+
+    tl_config = config.profiler.tracelens
+    checkout = resolve_tracelens_checkout(
+        tl_config.tracelens_repo_path, tl_config.tracelens_ref
+    )
+    request = {"tool": str(checkout.tool.resolve()), "commit": checkout.commit}
+    if config.run_mode == "docker":
+        request["receipt"] = IMAGE_RECEIPT
+    else:
+        state = workspace / "tracelens"
+        request.update(
+            receipt=str(state / "receipt.json"),
+            site=str(state / "site"),
+            prepare=bool(tl_config.auto_patch_runtime),
+        )
+    return request
+
+
 def execute_agentx(
     config, workspace: Path, runner_type: str, *, docker_image: str | None = None
 ):
@@ -1081,6 +1114,8 @@ def execute_agentx(
             ),
         )
         request["profile"] = settings
+        if settings["detailed_annotations"]:
+            request["tracelens"] = _tracelens_request(config, workspace)
         request["base_server_spec"] = spec
         request["server_spec"] = profile_server_spec(
             spec, settings, workspace, uuid.uuid4().hex

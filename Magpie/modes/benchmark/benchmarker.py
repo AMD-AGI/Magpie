@@ -335,7 +335,6 @@ class BenchmarkMode:
                 tracelens_runtime_result = prepare_tracelens_runtime_image(
                     config=self.config,
                     base_image=base_image,
-                    runner_type=runner_type,
                 )
                 self.config.docker_image = str(
                     tracelens_runtime_result.get("image") or base_image
