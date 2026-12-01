@@ -1216,7 +1216,7 @@ def test_tracelens_inference_prepare_patches_and_restores(tmp_path):
     assert cfg.envs["SGLANG_GRAPH_BATCH_CAPTURE"] == "True"
     assert "SGLANG_PROFILE_RECORD_SHAPE" not in cfg.envs
     assert cfg.envs["TRACELENS_SHAPE_DISCOVERY"] == "1"
-    assert cfg.envs["PYTHONPATH"] == "/opt/tracelens/tools/kernel_shape_tool"
+    assert cfg.envs["PYTHONPATH"] == "/opt/tracelens/tools/generic_shape_profiler"
     assert "--enable-profile-cuda-graph" in cfg.envs["EXTRA_SGLANG_ARGS"]
 
     restore = pipeline.restore()

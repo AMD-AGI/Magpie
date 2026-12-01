@@ -12,7 +12,7 @@ TRACELENS_LAYERS = {
             "SGLANG_GRAPH_BATCH_CAPTURE": "True",
             "TRACELENS_SHAPE_DISCOVERY": "1",
         },
-        "env_prepend": {"PYTHONPATH": ["/opt/tracelens/tools/kernel_shape_tool"]},
+        "env_prepend": {"PYTHONPATH": ["/opt/tracelens/tools/generic_shape_profiler"]},
         "profile_request": {
             "detailed_annotations": True,
             "record_shapes": True,
