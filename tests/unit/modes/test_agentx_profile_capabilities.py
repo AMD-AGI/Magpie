@@ -107,6 +107,14 @@ def test_detect_selects_the_requested_capabilities(tmp_path):
     assert record["argv"] == ["detect", "--framework", "sglang"]
 
 
+def test_detect_looks_for_tools_in_the_given_directory(tmp_path):
+    _tool(tmp_path)
+    _package(tmp_path, "vllm")
+    _select(tmp_path, tools_dir="/opt/tracelens/tools")
+    [record] = _log(tmp_path)
+    assert record["argv"][-2:] == ["--tools-dir", "/opt/tracelens/tools"]
+
+
 def test_missing_requested_capability_is_reported(tmp_path):
     _tool(tmp_path)
     result = _select(tmp_path, env=_environment(tmp_path, PYTHONPATH=""))

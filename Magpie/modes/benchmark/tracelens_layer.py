@@ -19,6 +19,7 @@ from typing import Any, Iterable
 SCHEMA = 1
 TOOL_DIR_NAME = "tracelens_patch"
 IMAGE_RECEIPT = "/opt/tracelens/receipt.json"
+IMAGE_TOOLS = "/opt/tracelens/tools"
 CONTAINER_TOOL = f"/opt/tracelens/tool/{TOOL_DIR_NAME}"
 DEFAULT_CAPABILITIES = (
     "detailed_annotations",
@@ -92,8 +93,11 @@ def apply_command(
     return command + ["--receipt", receipt]
 
 
-def detect_command(tool: str, framework: str) -> list[str]:
-    return [tool, "detect", "--framework", framework]
+def detect_command(
+    tool: str, framework: str, tools_dir: str | None = None
+) -> list[str]:
+    command = [tool, "detect", "--framework", framework]
+    return command + ["--tools-dir", tools_dir] if tools_dir else command
 
 
 def _strings(value: Any) -> bool:

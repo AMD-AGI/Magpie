@@ -1084,6 +1084,8 @@ def test_tracelens_in_docker_without_auto_patch_detects(tmp_path, monkeypatch):
         "detect",
         "--framework",
         "vllm",
+        "--tools-dir",
+        "/opt/tracelens/tools",
     ]
 
 

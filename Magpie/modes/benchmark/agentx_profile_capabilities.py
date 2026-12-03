@@ -154,7 +154,9 @@ def tracelens_capabilities(
                 ) from exc
             return tracelens_layer.select(out, capabilities)
         else:
-            args = tracelens_layer.detect_command(tool, framework)
+            args = tracelens_layer.detect_command(
+                tool, framework, tracelens.get("tools_dir")
+            )
         out = tracelens_layer.run_tool(
             [*prefix, *args], timeout=timeout, env=tool_env, cwd=location
         )

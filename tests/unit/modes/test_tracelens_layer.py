@@ -217,6 +217,7 @@ def test_commands():
         "--framework",
         "vllm",
     ]
+    assert tl.detect_command("tool", "vllm", "/tools")[-2:] == ["--tools-dir", "/tools"]
     assert tl.apply_command("tool", "sglang", "copy", "/r", "/site") == [
         "tool",
         "apply",

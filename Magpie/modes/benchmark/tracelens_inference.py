@@ -33,7 +33,7 @@ from .config import BenchmarkConfig
 from .inferencex import resolve_benchmark_serving, resolve_inferencex_root
 from .tracelens import ensure_tracelens_installed
 from . import tracelens_layer
-from .tracelens_layer import CONTAINER_TOOL, IMAGE_RECEIPT
+from .tracelens_layer import CONTAINER_TOOL, IMAGE_RECEIPT, IMAGE_TOOLS
 from .tracelens_runtime import resolve_tracelens_checkout
 
 logger = logging.getLogger(__name__)
@@ -510,7 +510,9 @@ class TraceLensInferencePipeline:
                     "-v",
                     f"{tool}:{CONTAINER_TOOL}:ro",
                     image,
-                    *tracelens_layer.detect_command(CONTAINER_TOOL, framework),
+                    *tracelens_layer.detect_command(
+                        CONTAINER_TOOL, framework, IMAGE_TOOLS
+                    ),
                 ]
             server_base_env = docker_image_env(image)
 

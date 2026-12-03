@@ -1035,7 +1035,7 @@ def _execute_docker(request, *, image: str, runner_type: str) -> dict[str, Any]:
 
 def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
     """Where the worker finds TraceLens's tool, receipt and patched copy."""
-    from .tracelens_layer import IMAGE_RECEIPT
+    from .tracelens_layer import IMAGE_RECEIPT, IMAGE_TOOLS
     from .tracelens_runtime import resolve_tracelens_checkout
 
     tl_config = config.profiler.tracelens
@@ -1051,7 +1051,7 @@ def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
         "capabilities": capabilities,
     }
     if config.run_mode == "docker":
-        request["receipt"] = IMAGE_RECEIPT
+        request.update(receipt=IMAGE_RECEIPT, tools_dir=IMAGE_TOOLS)
     else:
         state = workspace / "tracelens"
         request.update(
