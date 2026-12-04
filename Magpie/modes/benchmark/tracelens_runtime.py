@@ -429,7 +429,7 @@ def prepare_tracelens_runtime_image(
         "enabled": bool(
             tl_config.enabled and (tl_config.is_inference_mode or config.is_agentx)
         ),
-        "auto_patch_runtime": tl_config.auto_patch_runtime,
+        "auto_patch_runtime": tl_config.patches(config.run_mode),
         "framework": config.framework,
         "base_image": base_image,
         "image": base_image,
@@ -447,14 +447,14 @@ def prepare_tracelens_runtime_image(
         )
         return result
 
+    if not tl_config.patches(config.run_mode):
+        result["reason"] = "auto_patch_runtime=false"
+        return result
+
     checkout = resolve_tracelens_checkout(
         tl_config.tracelens_repo_path, tl_config.tracelens_ref
     )
     result.update(checkout.to_dict())
-
-    if not tl_config.auto_patch_runtime:
-        result["reason"] = "auto_patch_runtime=false"
-        return result
 
     extension: Optional[Dict[str, str]] = None
     if tl_config.extension_wheel_path:

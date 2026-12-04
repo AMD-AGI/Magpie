@@ -440,9 +440,11 @@ class TraceLensInferencePipeline:
             tracelens, server_base_env = self._tracelens_capabilities(
                 workspace, runtime
             )
-            result["tracelens"] = {k: v for k, v in tracelens.items() if k != "layer"}
+            result["tracelens"] = tracelens
             layer = tracelens["layer"]
-            self._apply_layer(envs, layer, result, server_base_env)
+            result["server_env"] = self._apply_layer(
+                envs, layer, result, server_base_env
+            )
 
             # ATOM ships its own runner and does not source InferenceX benchmark_lib.sh.
             if self.config.framework != "atom":
@@ -475,6 +477,17 @@ class TraceLensInferencePipeline:
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
         """Select TraceLens capabilities and return the server's inherited env."""
         framework = self.config.framework
+        run_mode = self.config.run_mode
+        patches = self.tl_config.patches(run_mode)
+        requested = self.tl_config.requested_capabilities(run_mode)
+        if not requested:
+            summary = (
+                "TraceLens left the framework as installed: auto_patch_runtime is "
+                "off and no capabilities are listed"
+            )
+            logger.info(summary)
+            nothing = {"ready": True, "summary": summary, "layer": {}}
+            return tracelens_layer.validate_result(nothing), {}
         tool = (runtime or {}).get("tracelens_tool")
         if not tool:
             tool = str(
@@ -487,7 +500,7 @@ class TraceLensInferencePipeline:
 
         if self.config.is_local:
             python = shutil.which("python3") or sys.executable
-            if self.tl_config.auto_patch_runtime:
+            if patches:
                 args = tracelens_layer.apply_command(
                     tool,
                     framework,
@@ -502,7 +515,7 @@ class TraceLensInferencePipeline:
         else:
             image = str(self.config.docker_image)
             command = ["docker", "run", "--rm", "--network", "none", "--entrypoint"]
-            if self.tl_config.auto_patch_runtime:
+            if patches:
                 command += ["cat", image, IMAGE_RECEIPT]
             else:
                 command += [
@@ -518,7 +531,7 @@ class TraceLensInferencePipeline:
 
         out = tracelens_layer.run_tool(command, timeout=TRACELENS_TOOL_TIMEOUT_SECONDS)
         (state / "patch.json").write_text(json.dumps(out, indent=2) + "\n")
-        tracelens = tracelens_layer.select(out, self.tl_config.capabilities)
+        tracelens = tracelens_layer.select(out, requested)
         logger.info("TraceLens: %s", tracelens["summary"])
         logger.info(
             "TraceLens capabilities enabled: %s", ", ".join(tracelens["enabled"])
@@ -535,16 +548,23 @@ class TraceLensInferencePipeline:
         layer: Dict[str, Any],
         result: Dict[str, Any],
         server_base_env: Dict[str, str],
-    ) -> None:
+    ) -> Dict[str, str]:
+        """Add the layer's server flags; return the environment only the server gets."""
         extra_key = f"EXTRA_{self.config.framework.upper()}_ARGS"
         server_args = shlex.split(str(envs.get(extra_key, "") or ""))
         flags = tracelens_layer.merge_args(server_args, layer)
         append_flag_value_args(envs, extra_key, [(flag, None) for flag in flags])
-        for name in tracelens_layer.merge_env(envs, layer):
+        server_env = dict(envs)
+        for name in tracelens_layer.merge_env(server_env, layer):
             warning = f"Keeping the configured {name}; TraceLens asked for {layer['env'][name]!r}"
             logger.warning(warning)
             result["warnings"].append(warning)
-        tracelens_layer.prepend_env(envs, layer, server_base_env)
+        tracelens_layer.prepend_env(server_env, layer, server_base_env)
+        return {
+            name: str(value)
+            for name, value in server_env.items()
+            if name not in envs or str(envs[name]) != str(value)
+        }
 
     def analyze(
         self,

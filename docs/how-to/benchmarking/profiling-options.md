@@ -189,7 +189,8 @@ needed InferenceX profiling helpers for the run, splits the rank-0 trace, and
 runs reports for all inference stages. Use `analysis_mode: pytorch` to keep the
 legacy direct PyTorch report flow.
 
-For Docker benchmarks, `auto_patch_runtime` defaults to `true`. Magpie then
+`auto_patch_runtime` defaults to `true` for Docker runs and `false` for local
+runs, where Magpie uses the framework you installed as it is. For Docker, Magpie
 builds one derived image per base image, TraceLens commit, and framework. The
 build runs TraceLens's `tracelens_patch apply` inside the image; TraceLens
 decides whether the installed framework needs a patch set, applies it when it
@@ -199,20 +200,32 @@ capabilities the patched runtime has. The derived image is tagged locally as
 `magpie-tracelens-<framework>:<digest>` and reused on later runs. With
 `auto_patch_runtime: false`, the configured image is used unchanged.
 
-Before each run, Magpie reads that receipt from the image. For local runs,
-Magpie runs `tracelens_patch apply` in copy mode, which mirrors the installed
-framework into `<workspace>/tracelens/site` and patches the mirror, then
-launches the server with that site first on `PYTHONPATH`. The installed
-packages are not modified. With `auto_patch_runtime: false`, Magpie runs
-`tracelens_patch detect` instead, which reports capabilities without patching.
+Before each run, Magpie reads that receipt from the image. For a local run with
+`auto_patch_runtime: true`, Magpie runs `tracelens_patch apply` in copy mode,
+which mirrors the installed framework into `<workspace>/tracelens/site` and
+patches the mirror, then launches the server with that site first on
+`PYTHONPATH`. The installed packages are not modified.
+
+Without patching, Magpie turns on only the capabilities you list in
+`capabilities`, using `tracelens_patch detect`, which reports what the runtime
+already has without patching. With nothing listed, Magpie does not run
+TraceLens's tool, needs no TraceLens checkout, and adds no TraceLens flags or
+environment to the server.
 
 TraceLens reports each capability as available, with how to turn it on, or
 unavailable, with why. Magpie turns on the ones listed in `capabilities`
-(default: `detailed_annotations`, `graph_capture_trace`, `record_shapes`,
-`with_stack`, `kernel_shapes`, `trace_markers`); names a framework does not
-define are skipped. TraceLens's output is written to
-`<workspace>/tracelens/patch.json`, and the benchmark report records what was
-enabled under `tracelens`. Set `require_ready: true` to fail the run when a
+(default when patching: `detailed_annotations`, `graph_capture_trace`,
+`record_shapes`, `with_stack`, `kernel_shapes`, `trace_markers`); names a
+framework does not define are skipped. Server flags go into the server's
+arguments. Environment variables and `PYTHONPATH` entries go only to the
+server process: Magpie's benchmark scripts receive them as
+`MAGPIE_SERVER_ENV_<NAME>`, so the benchmark client and the rest of the script
+are unchanged. Custom scripts get them in their whole environment instead.
+
+TraceLens's output is written to `<workspace>/tracelens/patch.json`. The
+benchmark report's `tracelens_analysis.preprocess` records what was enabled and
+the layer TraceLens asked for (`tracelens`), and the environment Magpie gave the
+server (`server_env`). Set `require_ready: true` to fail the run when a
 requested capability is unavailable; otherwise Magpie warns and continues.
 
 If no TraceLens source path is configured, Magpie keeps a clone at

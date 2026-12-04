@@ -27,7 +27,7 @@ from Magpie.modes.benchmark.tracelens_inference import (
     resolve_tl_extension,
     trace_arch_platform_from_runner,
 )
-from Magpie.modes.benchmark import tracelens_layer, tracelens_runtime
+from Magpie.modes.benchmark import agentx_runtime, tracelens_layer, tracelens_runtime
 from Magpie.modes.benchmark.tracelens_runtime import (
     TRACELENS_RUNTIME_DOCKERFILE,
     derive_tracelens_extension_image_tag,
@@ -176,7 +176,9 @@ def test_tracelens_config_supports_legacy_export_flags():
     assert cfg.analysis_mode == "inference"
     assert cfg.analysis_stages == ["prefilldecode", "decode", "prefill"]
     assert cfg.cli_timeout_seconds == 1800
-    assert cfg.auto_patch_runtime is True
+    assert cfg.auto_patch_runtime is None
+    assert cfg.patches("docker") is True
+    assert cfg.patches("local") is False
     assert cfg.export_format == "excel"
     assert cfg.export_excel is True
     assert cfg.export_csv is False
@@ -602,7 +604,7 @@ def test_prepare_tracelens_runtime_image_without_auto_patch_keeps_base_image(
 
     assert result["image"] == cfg.docker_image
     assert result["reason"] == "auto_patch_runtime=false"
-    assert result["tracelens_tool"].endswith("tracelens_patch")
+    assert "tracelens_tool" not in result
     assert docker.builds == []
 
 
@@ -691,7 +693,7 @@ def test_tracelens_inference_prepare_sets_vllm_capture_torch_profiler_flag(tmp_p
     assert "--profiler-config.detailed_trace_annotation True" in extra_args
     assert "--profiler-config.torch_profiler_dump_cuda_time_total False" in extra_args
     assert result["tracelens"]["summary"] == "vllm: stub"
-    assert "layer" not in result["tracelens"]
+    assert result["tracelens"]["layer"]["profiler_config"]["capture_torch_profiler"]
 
 
 def _layer(**layer):
@@ -775,8 +777,9 @@ def test_tracelens_inference_prepare_applies_atom_layer(tmp_path):
 
     result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
 
-    assert cfg.envs["ATOM_PROFILER_MORE"] == "1"
-    assert cfg.envs["ATOM_ENABLE_DETAILED_ANNOTATION"] == "1"
+    assert result["server_env"]["ATOM_PROFILER_MORE"] == "1"
+    assert result["server_env"]["ATOM_ENABLE_DETAILED_ANNOTATION"] == "1"
+    assert "ATOM_ENABLE_DETAILED_ANNOTATION" not in cfg.envs
     assert "--mark-trace" in cfg.envs["EXTRA_ATOM_ARGS"]
     # ATOM uses its own runner, so InferenceX benchmark_lib.sh must stay untouched.
     assert result["patched_files"] == []
@@ -933,7 +936,11 @@ def _local_sglang_config(tmp_path, **tracelens):
 @pytest.mark.real_tracelens_patch
 def test_tracelens_local_run_applies_into_a_site_and_selects(tmp_path):
     tool = _stub_tool(tmp_path, site="/ws/site")
-    cfg = _local_sglang_config(tmp_path, capabilities=["with_stack", "trace_markers"])
+    cfg = _local_sglang_config(
+        tmp_path,
+        auto_patch_runtime=True,
+        capabilities=["with_stack", "trace_markers"],
+    )
     workspace = tmp_path / "workspace"
 
     tracelens, base_env = TraceLensInferencePipeline(cfg)._tracelens_capabilities(
@@ -965,23 +972,69 @@ def test_tracelens_local_run_applies_into_a_site_and_selects(tmp_path):
 
 
 @pytest.mark.real_tracelens_patch
-def test_tracelens_without_auto_patch_only_detects(tmp_path):
+def test_tracelens_without_auto_patch_detects_only_listed_capabilities(tmp_path):
     tool = _stub_tool(tmp_path, kind="tracelens_patch.detect")
-    cfg = _local_sglang_config(tmp_path, auto_patch_runtime=False)
+    cfg = _local_sglang_config(
+        tmp_path, auto_patch_runtime=False, capabilities=["graph_capture_trace"]
+    )
 
     tracelens, _ = TraceLensInferencePipeline(cfg)._tracelens_capabilities(
         tmp_path / "workspace", {"tracelens_tool": str(tool)}
     )
 
     assert _calls(tool) == [["detect", "--framework", "sglang"]]
+    assert tracelens["enabled"] == ["graph_capture_trace"]
     assert tracelens["layer"]["args"] == ["--enable-profile-cuda-graph"]
+    assert tracelens["layer"]["env"] == {}
+
+
+@pytest.mark.real_tracelens_patch
+@pytest.mark.parametrize("tracelens", [{}, {"auto_patch_runtime": False}])
+def test_tracelens_local_run_is_left_alone_without_opt_in(tmp_path, tracelens):
+    cfg = _local_sglang_config(tmp_path, **tracelens)
+    pipeline = TraceLensInferencePipeline(cfg)
+
+    result, base_env = pipeline._tracelens_capabilities(
+        tmp_path / "workspace", {"tracelens_tool": str(tmp_path / "missing")}
+    )
+
+    assert result["enabled"] == [] and result["ready"] is True
+    assert base_env == {}
+    assert "left the framework as installed" in result["summary"]
+    assert not (tmp_path / "workspace" / "tracelens").exists()
+
+
+@pytest.mark.real_tracelens_patch
+def test_tracelens_local_prepare_adds_nothing_without_opt_in(tmp_path):
+    cfg = _local_sglang_config(tmp_path)
+    inferencex = tmp_path / "InferenceX"
+    (inferencex / "benchmarks").mkdir(parents=True)
+    (inferencex / "benchmarks" / "benchmark_lib.sh").write_text(
+        'num_prompts="$max_concurrency"\n'
+    )
+    (inferencex / "utils" / "bench_serving").mkdir(parents=True)
+    (inferencex / "utils" / "bench_serving" / "benchmark_serving.py").write_text(
+        'extra_body={"num_steps": 1, "merge_profiles": True, '
+        '"profile_by_stage": True},\n'
+    )
+    cfg.inferencex_path = str(inferencex)
+    before = dict(cfg.envs)
+
+    result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
+
+    assert result["server_env"] == {}
+    assert cfg.envs["EXTRA_SGLANG_ARGS"] == before["EXTRA_SGLANG_ARGS"]
+    assert "PYTHONPATH" not in cfg.envs
 
 
 @pytest.mark.real_tracelens_patch
 def test_tracelens_require_ready(tmp_path):
     tool = _stub_tool(tmp_path)
     runtime = {"tracelens_tool": str(tool)}
-    lenient = _local_sglang_config(tmp_path, auto_patch_runtime=False)
+    listed = ["with_stack", "detailed_annotations"]
+    lenient = _local_sglang_config(
+        tmp_path, auto_patch_runtime=False, capabilities=listed
+    )
     tracelens, _ = TraceLensInferencePipeline(lenient)._tracelens_capabilities(
         tmp_path / "lenient", runtime
     )
@@ -989,7 +1042,7 @@ def test_tracelens_require_ready(tmp_path):
     assert tracelens["degraded"] == ["detailed_annotations: not supported"]
 
     strict = _local_sglang_config(
-        tmp_path, auto_patch_runtime=False, require_ready=True
+        tmp_path, auto_patch_runtime=False, require_ready=True, capabilities=listed
     )
     with pytest.raises(RuntimeError, match="detailed_annotations: not supported"):
         TraceLensInferencePipeline(strict)._tracelens_capabilities(
@@ -1011,7 +1064,9 @@ def test_tracelens_require_ready(tmp_path):
 @pytest.mark.real_tracelens_patch
 def test_tracelens_rejects_another_schema(tmp_path):
     tool = _stub_tool(tmp_path, schema=2)
-    cfg = _local_sglang_config(tmp_path, auto_patch_runtime=False)
+    cfg = _local_sglang_config(
+        tmp_path, auto_patch_runtime=False, capabilities=["with_stack"]
+    )
     with pytest.raises(RuntimeError, match="schema 2"):
         TraceLensInferencePipeline(cfg)._tracelens_capabilities(
             tmp_path / "workspace", {"tracelens_tool": str(tool)}
@@ -1069,7 +1124,7 @@ def test_tracelens_in_docker_without_auto_patch_detects(tmp_path, monkeypatch):
     seen = _fake_docker(monkeypatch, _tracelens_output(kind="tracelens_patch.detect"))
 
     TraceLensInferencePipeline(
-        _docker_vllm_config(auto_patch_runtime=False)
+        _docker_vllm_config(auto_patch_runtime=False, capabilities=["with_stack"])
     )._tracelens_capabilities(
         tmp_path / "workspace", {"tracelens_tool": "/src/TraceLens/tracelens_patch"}
     )
@@ -1193,6 +1248,106 @@ def test_resolve_tracelens_checkout_rejects_a_checkout_without_the_tool(
         resolve_tracelens_checkout(str(tmp_path / "old-tracelens"))
 
 
+SERVER_ENV = {"PYTHONPATH": "/site:/user", "TRACELENS_SHAPE_DISCOVERY": "1"}
+
+
+def _server_env_mode(tmp_path, monkeypatch, script):
+    monkeypatch.delenv("TRACELENS_SHAPE_DISCOVERY", raising=False)
+    monkeypatch.setattr(
+        "Magpie.modes.benchmark.benchmarker.detect_gpu",
+        lambda: (GPUVendor.AMD, "gfx950"),
+    )
+    cfg = BenchmarkConfig.from_dict(
+        {
+            "framework": "sglang",
+            "model": "demo",
+            "inferencex_path": str(tmp_path),
+            "envs": {"PYTHONPATH": "/user"},
+        }
+    )
+    mode = BenchmarkMode(cfg, output_dir=str(tmp_path / "results"))
+    mode._server_env = dict(SERVER_ENV)
+    monkeypatch.setattr(mode, "_get_benchmark_script", lambda runner: script)
+    return mode
+
+
+def _docker_env(cmd):
+    return dict(
+        cmd[i + 1].split("=", 1) for i, arg in enumerate(cmd[:-1]) if arg == "-e"
+    )
+
+
+def test_tracelens_server_env_goes_only_to_the_server_in_magpie_scripts(
+    tmp_path, monkeypatch
+):
+    scripts = Path(tracelens_runtime.__file__).parents[2] / "scripts/benchmark"
+    mode = _server_env_mode(tmp_path, monkeypatch, str(scripts / "sglang_mi355x.sh"))
+
+    _, local = mode._build_local_command(tmp_path / "ws", "mi355x")
+    docker = _docker_env(mode._build_docker_command("img", tmp_path / "ws", "mi355x"))
+
+    for env in (local, docker):
+        assert env["MAGPIE_SERVER_ENV_PYTHONPATH"] == "/site:/user"
+        assert env["MAGPIE_SERVER_ENV_TRACELENS_SHAPE_DISCOVERY"] == "1"
+        assert env["PYTHONPATH"] == "/user"
+        assert "TRACELENS_SHAPE_DISCOVERY" not in env
+    assert mode.config.envs == {"PYTHONPATH": "/user"}
+
+
+def test_tracelens_server_env_falls_back_to_the_whole_script_elsewhere(
+    tmp_path, monkeypatch, caplog
+):
+    mode = _server_env_mode(tmp_path, monkeypatch, "benchmarks/custom.sh")
+
+    _, env = mode._build_local_command(tmp_path / "ws", "mi355x")
+
+    assert env["PYTHONPATH"] == "/site:/user"
+    assert env["TRACELENS_SHAPE_DISCOVERY"] == "1"
+    assert not any(key.startswith("MAGPIE_SERVER_ENV_") for key in env)
+    assert "applies to the whole script" in caplog.text
+
+
+def _agentx_tracelens(tmp_path, run_mode, **tracelens):
+    tl = TraceLensConfig(
+        enabled=True,
+        tracelens_repo_path=str(_tracelens_checkout(tmp_path)),
+        **tracelens,
+    )
+    config = type("Config", (), {"run_mode": run_mode})()
+    config.profiler = type("Profiler", (), {"tracelens": tl})()
+    return agentx_runtime._tracelens_request(config, tmp_path / "ws")
+
+
+def test_agentx_local_detects_detailed_annotations_only_by_default(tmp_path):
+    request = _agentx_tracelens(tmp_path, "local")
+
+    assert request["capabilities"] == ["detailed_annotations"]
+    assert not {"prepare", "receipt", "site"} & set(request)
+
+
+def test_agentx_local_patches_only_when_asked(tmp_path):
+    request = _agentx_tracelens(tmp_path, "local", auto_patch_runtime=True)
+
+    assert request["prepare"] is True
+    assert request["site"] == str(tmp_path / "ws" / "tracelens" / "site")
+    assert request["capabilities"] == list(tracelens_layer.DEFAULT_CAPABILITIES)
+
+
+def test_agentx_local_turns_on_listed_capabilities(tmp_path):
+    request = _agentx_tracelens(tmp_path, "local", capabilities=["kernel_shapes"])
+
+    assert request["capabilities"] == ["kernel_shapes", "detailed_annotations"]
+    assert "prepare" not in request
+
+
+def test_agentx_docker_reads_the_image_receipt(tmp_path):
+    request = _agentx_tracelens(tmp_path, "docker")
+
+    assert request["receipt"] == tracelens_layer.IMAGE_RECEIPT
+    assert request["tools_dir"] == tracelens_layer.IMAGE_TOOLS
+    assert request["capabilities"] == list(tracelens_layer.DEFAULT_CAPABILITIES)
+
+
 def test_tracelens_inference_prepare_patches_and_restores(tmp_path):
     inferencex = tmp_path / "InferenceX"
     bench_dir = inferencex / "benchmarks"
@@ -1240,12 +1395,17 @@ def test_tracelens_inference_prepare_patches_and_restores(tmp_path):
     assert '"record_shapes": True' in patched_serving
     assert '"start_step": 6016' in patched_serving
     assert '"num_steps": 256' in patched_serving
-    assert cfg.envs["SGLANG_PROFILE_WITH_STACK"] == "True"
-    assert cfg.envs["SGLANG_PROFILE_RECORD_SHAPES"] == "True"
-    assert cfg.envs["SGLANG_GRAPH_BATCH_CAPTURE"] == "True"
-    assert "SGLANG_PROFILE_RECORD_SHAPE" not in cfg.envs
-    assert cfg.envs["TRACELENS_SHAPE_DISCOVERY"] == "1"
-    assert cfg.envs["PYTHONPATH"] == "/opt/tracelens/tools/generic_shape_profiler"
+    assert result["server_env"] == {
+        "SGLANG_PROFILE_WITH_STACK": "True",
+        "SGLANG_PROFILE_RECORD_SHAPES": "True",
+        "SGLANG_GRAPH_BATCH_CAPTURE": "True",
+        "TRACELENS_SHAPE_DISCOVERY": "1",
+        "PYTHONPATH": "/opt/tracelens/tools/generic_shape_profiler",
+    }
+    assert not set(result["server_env"]) & set(cfg.envs)
+    assert result["tracelens"]["layer"]["env_prepend"] == {
+        "PYTHONPATH": ["/opt/tracelens/tools/generic_shape_profiler"]
+    }
     assert "--enable-profile-cuda-graph" in cfg.envs["EXTRA_SGLANG_ARGS"]
 
     restore = pipeline.restore()

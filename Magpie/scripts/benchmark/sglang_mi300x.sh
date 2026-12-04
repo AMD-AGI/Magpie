@@ -87,7 +87,7 @@ done
 
 set -x
 if [[ "$PHASE" == "server" || "$PHASE" == "all" ]]; then
-  setsid python3 -m sglang.launch_server \
+  setsid env "${MAGPIE_SERVER_ENV[@]}" python3 -m sglang.launch_server \
     --model-path=$MODEL \
     --host=0.0.0.0 \
     --port=$PORT \

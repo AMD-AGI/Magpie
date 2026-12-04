@@ -85,13 +85,14 @@ benchmark:
       enabled: true                 # Enable TraceLens analysis
       analysis_mode: inference      # Optional, default: inference
       analysis_stages: all          # Optional, default: all
-      auto_patch_runtime: true      # Optional, default: true for Docker runs
-                                    # TraceLens decides whether the framework
-                                    # needs a patch; Magpie builds and caches
-                                    # the derived image.
+      auto_patch_runtime: true      # Optional, default: true for Docker runs,
+                                    # false for local runs. TraceLens decides
+                                    # whether the framework needs a patch;
+                                    # Magpie builds and caches the derived image.
       tracelens_repo_path: null     # Optional checkout; otherwise use the cache
       tracelens_ref: main           # Branch, tag, or commit for the cached clone
       capabilities:                 # TraceLens capabilities to turn on if available
+                                    # (default: these when patching, none otherwise)
         - detailed_annotations
         - graph_capture_trace
         - record_shapes
@@ -468,7 +469,7 @@ benchmark:
       enabled: true
       # analysis_mode defaults to inference
       # analysis_stages defaults to all (prefilldecode, decode, prefill)
-      # auto_patch_runtime defaults to true for Docker runs
+      # auto_patch_runtime defaults to true for Docker runs, false for local runs
       # tracelens_repo_path can select a checkout; otherwise Magpie fetches tracelens_ref
       # extension_wheel_path can add a local TraceLens extension to the image
       # cli_timeout_seconds defaults to 1800

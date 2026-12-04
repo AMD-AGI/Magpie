@@ -88,7 +88,7 @@ fi
 
 set -x
 if [[ "$PHASE" == "server" || "$PHASE" == "all" ]]; then
-  setsid vllm serve $MODEL --port $PORT \
+  setsid env "${MAGPIE_SERVER_ENV[@]}" vllm serve $MODEL --port $PORT \
     --tensor-parallel-size=$TP \
     --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
     --max-model-len $MAX_MODEL_LEN \

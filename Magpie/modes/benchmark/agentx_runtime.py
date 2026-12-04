@@ -1042,7 +1042,7 @@ def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
     checkout = resolve_tracelens_checkout(
         tl_config.tracelens_repo_path, tl_config.tracelens_ref
     )
-    capabilities = list(tl_config.capabilities)
+    capabilities = tl_config.requested_capabilities(config.run_mode)
     if "detailed_annotations" not in capabilities:
         capabilities.append("detailed_annotations")
     request = {
@@ -1052,12 +1052,12 @@ def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
     }
     if config.run_mode == "docker":
         request.update(receipt=IMAGE_RECEIPT, tools_dir=IMAGE_TOOLS)
-    else:
+    elif tl_config.patches(config.run_mode):
         state = workspace / "tracelens"
         request.update(
             receipt=str(state / "receipt.json"),
             site=str(state / "site"),
-            prepare=bool(tl_config.auto_patch_runtime),
+            prepare=True,
         )
     return request
 
