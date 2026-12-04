@@ -48,3 +48,11 @@ else
       --stage-to "${EVAL_RESULT_DIR:?}" --framework lm-eval
   }
 fi
+
+# Magpie passes server-only variables as MAGPIE_SERVER_ENV_<NAME>; start the
+# server with: env "${MAGPIE_SERVER_ENV[@]}" <server command>
+MAGPIE_SERVER_ENV=()
+for _magpie_name in ${!MAGPIE_SERVER_ENV_@}; do
+  MAGPIE_SERVER_ENV+=("${_magpie_name#MAGPIE_SERVER_ENV_}=${!_magpie_name}")
+done
+unset _magpie_name

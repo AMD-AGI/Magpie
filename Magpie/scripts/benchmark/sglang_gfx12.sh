@@ -128,7 +128,7 @@ if [[ "$PHASE" == "server" || "$PHASE" == "all" ]]; then
     "${DEFAULT_ARGS[@]}"
     "${EXTRA_SGLANG_ARGV[@]}"
   )
-  setsid "${SERVER_CMD[@]}" > "$SERVER_LOG" 2>&1 &
+  setsid env "${MAGPIE_SERVER_ENV[@]}" "${SERVER_CMD[@]}" > "$SERVER_LOG" 2>&1 &
 
   SERVER_PID=$!
   if [[ "$PHASE" == "all" ]]; then

@@ -20,7 +20,10 @@ LIBRARY = r"""
 check_env_vars() { :; }
 hf() { :; }
 rocm-smi() { printf 'MEC 999\n'; }
-setsid() { "$TEST_PYTHON" "$SERVER_CAPTURE_SCRIPT" "$@"; }
+setsid() {
+    [[ "$1" != env ]] || shift
+    "$TEST_PYTHON" "$SERVER_CAPTURE_SCRIPT" "$@"
+}
 wait_for_server_ready() { wait "$SERVER_PID"; }
 """
 

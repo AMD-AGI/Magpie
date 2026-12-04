@@ -29,7 +29,14 @@ LIBRARY = r"""
 check_env_vars() { :; }
 hf() { :; }
 rocm-smi() { printf 'MEC 999\n'; }
-setsid() { "$TEST_PYTHON" "$SERVER_CAPTURE_SCRIPT" "$@"; }
+setsid() {
+    local assigns=()
+    if [[ "$1" == env ]]; then
+        shift
+        while [[ "$1" == *=* ]]; do assigns+=("$1"); shift; done
+    fi
+    env "${assigns[@]}" "$TEST_PYTHON" "$SERVER_CAPTURE_SCRIPT" "$@"
+}
 wait_for_server_ready() { wait "$SERVER_PID"; }
 run_benchmark_serving() {
     if [[ -f infx/bench_serving/benchmark_serving.py ]]; then
@@ -58,7 +65,12 @@ def _fixture(tmp_path, packaged):
     else:
         (client / "benchmark_serving.py").write_text(CAPTURE + "\ncapture()\n")
     capture_script = tmp_path / "capture-server.py"
-    capture_script.write_text(CAPTURE + "\ncapture()\n")
+    capture_script.write_text(
+        CAPTURE
+        + "\ncapture()\n"
+        + "Path(os.environ['CAPTURE'] + '.probe')"
+        + ".write_text(os.environ.get('MAGPIE_PROBE', ''))\n"
+    )
     results = tmp_path / "result dir"
     results.mkdir()
     env = {
@@ -220,6 +232,18 @@ def test_tokenizer_selection_does_not_change_server_argv(tmp_path, script_name):
     )
     assert _run(project, script_name, env) == original
     assert "--tokenizer-mode" not in original
+
+
+@pytest.mark.parametrize(
+    "script_name", (*SCRIPT_NAMES, "sglang_mi300x.sh", "sglang_mi355x.sh")
+)
+def test_server_only_environment_reaches_the_server(tmp_path, script_name):
+    project, env = _fixture(tmp_path, packaged=False)
+    env["MAGPIE_RUN_PHASE"] = "server"
+    env["MAGPIE_SERVER_ENV_MAGPIE_PROBE"] = "value with spaces"
+    _run(project, script_name, env)
+    probe = Path(env["CAPTURE"] + ".probe")
+    assert probe.read_text() == "value with spaces"
 
 
 def test_client_tokenizer_value_is_one_argument(tmp_path):

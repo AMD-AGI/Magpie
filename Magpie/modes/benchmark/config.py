@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from .agentx_launch import validate_overrides
+from .tracelens_layer import DEFAULT_CAPABILITIES as DEFAULT_TRACELENS_CAPABILITIES
 
 logger = logging.getLogger(__name__)
 
@@ -182,11 +183,15 @@ class TraceLensConfig:
         analysis_stages: Inference stages to analyze. Accepts "all" or any
             combination of "prefilldecode"/"mixed", "decode", and "prefill".
         cli_timeout_seconds: Timeout for each TraceLens CLI postprocess command.
-        auto_patch_runtime: Build a TraceLens-ready Docker image from supported
-            official vLLM/SGLang images when needed.
-        tracelens_repo_path: Path to a public TraceLens source checkout used
-            for runtime image patching. Defaults to $TRACELENS_REPO_PATH or
-            common sibling checkout locations.
+        auto_patch_runtime: Let tracelens_patch patch the framework (default:
+            on for Docker runs, off for local runs).
+        tracelens_repo_path: TraceLens checkout (default: $TRACELENS_REPO_PATH,
+            then a cached clone).
+        tracelens_ref: TraceLens ref for the cached clone (default: main).
+        capabilities: TraceLens capabilities to turn on when the runtime has them
+            (default: all that Magpie knows when patching; without patching,
+            the stock ones for Docker runs and none for local runs).
+        require_ready: Fail when a requested capability is unavailable.
         extension_wheel_path: Optional local TraceLens extension wheel to install
             as a final layer on the TraceLens-ready runtime image.
         runtime_patch_image_tag: Optional Docker tag for the derived image.
@@ -204,8 +209,11 @@ class TraceLensConfig:
     )
     num_steps: int = 32
     cli_timeout_seconds: int = 1800
-    auto_patch_runtime: bool = True
+    auto_patch_runtime: Optional[bool] = None
     tracelens_repo_path: Optional[str] = None
+    tracelens_ref: str = "main"
+    capabilities: Optional[List[str]] = None
+    require_ready: bool = False
     extension_wheel_path: Optional[str] = None
     runtime_patch_image_tag: Optional[str] = None
     runtime_patch_force_rebuild: bool = False
@@ -232,6 +240,18 @@ class TraceLensConfig:
         self.analysis_stages = self._normalize_analysis_stages(
             self.analysis_stages
         )
+        if self.auto_patch_runtime is not None:
+            self.auto_patch_runtime = bool(self.auto_patch_runtime)
+        if isinstance(self.capabilities, str):
+            self.capabilities = [
+                part.strip() for part in self.capabilities.split(",") if part.strip()
+            ]
+        if self.capabilities is not None:
+            if not isinstance(self.capabilities, (list, tuple)) or not all(
+                isinstance(name, str) for name in self.capabilities
+            ):
+                raise ValueError("capabilities must be a list of capability names")
+            self.capabilities = list(dict.fromkeys(self.capabilities))
         if self.num_steps <= 0:
             raise ValueError(f"num_steps must be positive, got {self.num_steps}")
         if self.cli_timeout_seconds <= 0:
@@ -248,6 +268,28 @@ class TraceLensConfig:
     def is_inference_mode(self) -> bool:
         """Check whether TraceLens should run inference-specific analysis."""
         return self.analysis_mode == "inference"
+
+    def patches(self, run_mode: str) -> bool:
+        """Whether tracelens_patch may patch the framework for this run mode."""
+        if self.auto_patch_runtime is None:
+            return run_mode != "local"
+        return self.auto_patch_runtime
+
+    def requested_capabilities(self, run_mode: str) -> List[str]:
+        """Without patching, only the capabilities the user listed are turned on."""
+        if self.capabilities is not None:
+            return list(self.capabilities)
+        if self.patches(run_mode):
+            return list(DEFAULT_TRACELENS_CAPABILITIES)
+        return []
+
+    def adds_stock_capabilities(self, run_mode: str) -> bool:
+        """Unpatched Docker runs still turn on what the stock framework has."""
+        return (
+            self.capabilities is None
+            and not self.patches(run_mode)
+            and run_mode != "local"
+        )
 
     @staticmethod
     def _normalize_analysis_stages(value: Any) -> List[str]:
@@ -326,6 +368,11 @@ class TraceLensConfig:
             "cli_timeout_seconds": self.cli_timeout_seconds,
             "auto_patch_runtime": self.auto_patch_runtime,
             "tracelens_repo_path": self.tracelens_repo_path,
+            "tracelens_ref": self.tracelens_ref,
+            "capabilities": (
+                None if self.capabilities is None else list(self.capabilities)
+            ),
+            "require_ready": self.require_ready,
             "extension_wheel_path": self.extension_wheel_path,
             "runtime_patch_image_tag": self.runtime_patch_image_tag,
             "runtime_patch_force_rebuild": self.runtime_patch_force_rebuild,
@@ -356,8 +403,11 @@ class TraceLensConfig:
             analysis_stages=data.get("analysis_stages", "all"),
             num_steps=int(data.get("num_steps", 32)),
             cli_timeout_seconds=int(data.get("cli_timeout_seconds", 1800)),
-            auto_patch_runtime=bool(data.get("auto_patch_runtime", True)),
+            auto_patch_runtime=data.get("auto_patch_runtime"),
             tracelens_repo_path=data.get("tracelens_repo_path"),
+            tracelens_ref=str(data.get("tracelens_ref") or "main"),
+            capabilities=data.get("capabilities"),
+            require_ready=bool(data.get("require_ready", False)),
             extension_wheel_path=data.get("extension_wheel_path"),
             runtime_patch_image_tag=data.get("runtime_patch_image_tag"),
             runtime_patch_force_rebuild=bool(

@@ -18,7 +18,7 @@ from Magpie.modes.benchmark.agentx_launch import (
     prepare_server_launch,
     read_launch_evidence,
 )
-from Magpie.modes.benchmark.config import TorchProfilerConfig
+from Magpie.modes.benchmark.config import TorchProfilerConfig, TraceLensConfig
 
 SERVER = r"""
 import gzip, http.server, json, os, sys, threading, time
@@ -280,7 +280,8 @@ def diagnostic_config(tmp_path, monkeypatch):
                 num_steps=3,
                 capture_timeout_seconds=2,
                 flush_timeout_seconds=2,
-            )
+            ),
+            tracelens=TraceLensConfig(),
         ),
         server_lifecycle=SimpleNamespace(server_ready_timeout_s=3),
         timeout_seconds=6,
@@ -387,64 +388,73 @@ def test_invalid_first_capture_window_fails_before_server_start(
     assert not (_fixture(config) / "server.json").exists()
 
 
-def _enhanced_runtime(config, tmp_path, framework, *, legacy=False, shape=True):
+STUB_TRACELENS = r"""
+import json, sys
+from pathlib import Path
+kind = "receipt" if sys.argv[1] == "apply" else "detect"
+layer = json.loads((Path(__file__).parent / "layer.json").read_text())
+layer["server_args"] = layer.pop("args", [])
+print(json.dumps({
+    "schema": 1, "kind": f"tracelens_patch.{kind}", "summary": "stub",
+    "patch": {"status": "applied"},
+    "available": {"detailed_annotations": layer}, "unavailable": {},
+}))
+"""
+
+ENHANCED_LAYERS = {
+    "sglang": {
+        "args": ["--enable-profile-cuda-graph"],
+        "env": {
+            "SGLANG_PROFILE_WITH_STACK": "True",
+            "SGLANG_PROFILE_RECORD_SHAPES": "True",
+            "SGLANG_GRAPH_BATCH_CAPTURE": "True",
+        },
+        "profile_request": {"record_shapes": True, "with_stack": True},
+    },
+    "vllm": {
+        "profiler_config": {
+            "detailed_trace_annotation": True,
+            "torch_profiler_record_shapes": True,
+        },
+    },
+}
+
+
+def _enhanced_runtime(config, tmp_path, framework, variant):
     config.framework = framework
     config.profiler.torch_profiler.detailed_annotations = True
     spec = config.agentx.resolved["server-launch-spec"]
     spec["framework"] = framework
-    packages = tmp_path / "instrumented source"
-    files = {
-        "sglang/srt/server_args.py": (
-            "class ServerArgs:\n"
-            "    enable_profile_cuda_graph: bool = False\n"
-            + (
-                "    enable_shape_discovery_for_cuda_graph_profile: bool = False\n"
-                if shape
-                else ""
-            )
-        ),
-        "sglang/srt/managers/io_struct.py": (
-            "class ProfileReq:\n"
-            + ("    shape_discovery: bool = False\n" if shape else "")
-            + "    "
-            + ("detailed_annotations" if legacy else "roofline_annotations")
-            + ": bool = False\n"
-        ),
-        "vllm/config.py": (
-            "class ProfilerConfig:\n    detailed_trace_annotation: bool = False\n    "
-            + (
-                "capture_torch_profiler: bool = False\n"
-                if legacy
-                else "capture_torch_profiler_dir: str = ''\n"
-            )
-        ),
-    }
-    for name, contents in files.items():
-        path = packages / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        for parent in path.parents:
-            if parent == packages:
-                break
-            (parent / "__init__.py").touch()
-        path.write_text(contents)
-    spec["env"].update(PYTHONPATH=str(packages), PROFILE_TEST_ENHANCED="1")
+    layer = copy.deepcopy(ENHANCED_LAYERS[framework])
+    if framework == "sglang":
+        layer["profile_request"][variant] = True
+    elif variant == "capture_torch_profiler_dir":
+        layer["profiler_config_dirs"] = {variant: "capture_traces"}
+    else:
+        layer["profiler_config"][variant] = True
+    tool = tmp_path / "TraceLens" / "tracelens_patch"
+    tool.mkdir(parents=True)
+    (tool / "__main__.py").write_text(STUB_TRACELENS)
+    (tool / "layer.json").write_text(json.dumps(layer))
+    config.profiler.tracelens.tracelens_repo_path = str(tool.parent)
+    spec["env"].update(PROFILE_TEST_ENHANCED="1")
+    return layer
 
 
 @pytest.mark.parametrize(
-    "framework,legacy,shape",
+    "framework,variant",
     [
-        ("sglang", False, True),
-        ("sglang", True, True),
-        pytest.param("sglang", True, False, id="sglang-0.5.20-capabilities"),
-        ("vllm", False, True),
-        ("vllm", True, True),
+        ("sglang", "roofline_annotations"),
+        ("sglang", "detailed_annotations"),
+        ("vllm", "capture_torch_profiler_dir"),
+        ("vllm", "capture_torch_profiler"),
     ],
 )
-def test_enhanced_runtime_probe_and_two_captures_keep_shared_graph_evidence(
-    diagnostic_config, tmp_path, framework, legacy, shape
+def test_enhanced_runtime_layer_and_two_captures_keep_shared_graph_evidence(
+    diagnostic_config, tmp_path, framework, variant
 ):
     config = diagnostic_config
-    _enhanced_runtime(config, tmp_path, framework, legacy=legacy, shape=shape)
+    layer = _enhanced_runtime(config, tmp_path, framework, variant)
     config.profiler.torch_profiler.num_profiles = 2
     config.profiler.torch_profiler.interval_seconds = 0.05
     config.envs["PROFILE_TEST_DURATION"] = "2.5"
@@ -454,10 +464,12 @@ def test_enhanced_runtime_probe_and_two_captures_keep_shared_graph_evidence(
     capture = _capture(result)
     receipt = read_launch_evidence(config, workspace)
     assert receipt["torch_profiler"]["detailed_annotations"] is True
+    assert receipt["torch_profiler"]["tracelens"]["layer"]["args"] == layer.get("args", [])
     root = Path(receipt["torch_profiler"]["trace_dir"])
     shared = root / "capture_traces"
     assert (shared / "graph.trace.json").is_file()
     assert capture["completed_profiles"] == 2
+    assert capture["tracelens"]["summary"] == "stub"
     for profile in capture["profiles"]:
         directory = Path(profile["trace_dir"])
         link = directory / "capture_traces"
@@ -470,30 +482,16 @@ def test_enhanced_runtime_probe_and_two_captures_keep_shared_graph_evidence(
             for path in paths
         )
         assert all("capture_traces" not in path for path in profile["trace_files"])
+        assert profile["tracelens"] == capture["tracelens"]
     starts = _json_lines(_fixture(config) / "starts.jsonl")
     assert len(starts) == 2
+    argv = json.loads((_fixture(config) / "server.json").read_text())["argv"]
     if framework == "sglang":
-        field = "detailed_annotations" if legacy else "roofline_annotations"
-        capabilities = {
-            "annotation_field": field,
-            "shape_discovery": shape,
-            "graph_capture": True,
-            "graph_shape_discovery": shape,
-        }
-        assert receipt["torch_profiler"]["capabilities"] == capabilities
-        assert capture["capabilities"] == capabilities
-        assert all(p["capabilities"] == capabilities for p in capture["profiles"])
-        argv = json.loads((_fixture(config) / "server.json").read_text())["argv"]
-        assert "--disable-cuda-graph" not in argv
         assert "--enable-profile-cuda-graph" in argv
-        assert ("--enable-shape-discovery-for-cuda-graph-profile" in argv) is shape
-        assert all(start["body"][field] is True for start in starts)
+        assert "--enable-shape-discovery-for-cuda-graph-profile" not in argv
+        assert all(start["body"][variant] is True for start in starts)
         assert all(start["body"]["record_shapes"] is True for start in starts)
-        assert all(start["body"]["with_stack"] is True for start in starts)
-        if shape:
-            assert all(start["body"]["shape_discovery"] is True for start in starts)
-        else:
-            assert all("shape_discovery" not in start["body"] for start in starts)
+        assert all("shape_discovery" not in start["body"] for start in starts)
         receipt["runtime_environment"]["SGLANG_PROFILE_RECORD_SHAPES"] = "False"
         receipt["evidence_sha256"] = digest(
             {key: value for key, value in receipt.items() if key != "evidence_sha256"}
@@ -501,6 +499,12 @@ def test_enhanced_runtime_probe_and_two_captures_keep_shared_graph_evidence(
         (workspace / "agentx_server_launch.json").write_text(json.dumps(receipt))
         with pytest.raises(ValueError, match="annotation environment"):
             read_launch_evidence(config, workspace)
+    else:
+        options = json.loads(argv[argv.index("--profiler-config") + 1])
+        assert options["detailed_trace_annotation"] is True
+        output = Path(options["torch_profiler_dir"])
+        expected = str(output / "capture_traces") if variant.endswith("_dir") else True
+        assert options[variant] == expected
     _assert_single_server_and_client(config, starts)
 
 

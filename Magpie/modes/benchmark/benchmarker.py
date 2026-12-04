@@ -151,6 +151,7 @@ class BenchmarkMode:
             container_writable=config.run_mode == "docker",
         )
         self._task_id: Optional[str] = None
+        self._server_env: Dict[str, str] = {}
     
     @property
     def _managed_agentx(self) -> Optional[Dict[str, Any]]:
@@ -335,7 +336,6 @@ class BenchmarkMode:
                 tracelens_runtime_result = prepare_tracelens_runtime_image(
                     config=self.config,
                     base_image=base_image,
-                    runner_type=runner_type,
                 )
                 self.config.docker_image = str(
                     tracelens_runtime_result.get("image") or base_image
@@ -372,6 +372,7 @@ class BenchmarkMode:
         # small number of InferenceX helper files before the benchmark starts.
         tracelens_inference_pipeline: Optional[TraceLensInferencePipeline] = None
         tracelens_preprocess_result: Optional[Dict[str, Any]] = None
+        self._server_env = {}
         if is_tracelens_inference_enabled(self.config):
             logger.info("Preparing TraceLens inference-mode benchmark hooks")
             tracelens_inference_pipeline = TraceLensInferencePipeline(self.config)
@@ -382,6 +383,9 @@ class BenchmarkMode:
                 )
                 if tracelens_runtime_result is not None:
                     tracelens_preprocess_result["runtime"] = tracelens_runtime_result
+                self._server_env = dict(
+                    tracelens_preprocess_result.get("server_env") or {}
+                )
                 for warning in tracelens_preprocess_result.get("warnings", []):
                     logger.warning("TraceLens preprocess warning: %s", warning)
                 # Refresh the config snapshot after preprocess mutates envs.
@@ -1093,6 +1097,7 @@ class BenchmarkMode:
             cmd.extend(["-v", f"{inferencex_path}:/opt/InferenceX"])
 
         support_dir = Path(__file__).parents[2] / "scripts/benchmark"
+        self._add_server_env(env_vars, benchmark_script)
         if Path(benchmark_script).parent == support_dir:
             cmd.extend(["-v", f"{support_dir}:/opt/magpie-benchmark:ro"])
             benchmark_script = f"/opt/magpie-benchmark/{Path(benchmark_script).name}"
@@ -1183,6 +1188,24 @@ class BenchmarkMode:
                 logger.info(f"Removed symlink {symlink}")
         except OSError as e:
             logger.warning(f"Could not remove symlink {symlink}: {e}")
+
+    def _add_server_env(self, env_vars: dict[str, str], benchmark_script: str) -> None:
+        """Magpie's scripts apply ``MAGPIE_SERVER_ENV_<NAME>`` to the server only."""
+        if not self._server_env:
+            return
+        support_dir = Path(__file__).parents[2] / "scripts/benchmark"
+        if Path(benchmark_script).parent == support_dir:
+            env_vars.update(
+                {f"MAGPIE_SERVER_ENV_{k}": v for k, v in self._server_env.items()}
+            )
+            return
+        logger.warning(
+            "%s is not a Magpie script, so the TraceLens server environment (%s) "
+            "applies to the whole script",
+            benchmark_script,
+            ", ".join(sorted(self._server_env)),
+        )
+        env_vars.update(self._server_env)
 
     def _set_generic_eval_defaults(
         self, env: dict[str, str], benchmark_script: str
@@ -1286,6 +1309,7 @@ class BenchmarkMode:
             env_vars.update(launch_environment(self.config, workspace))
         if phase == "server" and server_pid_file is not None:
             env_vars["MAGPIE_SERVER_PID_FILE"] = str(server_pid_file)
+        self._add_server_env(env_vars, benchmark_script)
 
         if self.config.profiler.torch_profiler.enabled:
             torch_trace_dir = workspace / "torch_trace"
@@ -1911,6 +1935,7 @@ class BenchmarkMode:
             and not key.startswith("MAGPIE_EVAL_")
             and not key.startswith("RESULT_")
         }
+        server_env.update(self._server_env)
 
         desired = {
             "framework": fw,

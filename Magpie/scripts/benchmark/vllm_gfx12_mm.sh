@@ -119,7 +119,7 @@ if [[ "$PHASE" == "server" || "$PHASE" == "all" ]]; then
   python3 -c 'import json, platform, torch, vllm; print(json.dumps({"python": platform.python_version(), "torch": torch.__version__, "vllm": vllm.__version__, "hip": torch.version.hip}, indent=2))' \
     > "$WORKSPACE_DIR/runtime_versions.json"
 
-  setsid "${SERVER_CMD[@]}" > "$SERVER_LOG" 2>&1 &
+  setsid env "${MAGPIE_SERVER_ENV[@]}" "${SERVER_CMD[@]}" > "$SERVER_LOG" 2>&1 &
   SERVER_PID=$!
   if [[ "$PHASE" == "all" ]]; then
     trap 'magpie_stop_benchmark_server_stack "$SERVER_PID"' EXIT INT TERM
