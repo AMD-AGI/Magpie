@@ -179,6 +179,12 @@ def test_tracelens_config_supports_legacy_export_flags():
     assert cfg.auto_patch_runtime is None
     assert cfg.patches("docker") is True
     assert cfg.patches("local") is False
+    assert cfg.adds_stock_capabilities("docker") is False
+    off = TraceLensConfig.from_dict({"enabled": True, "auto_patch_runtime": False})
+    assert off.adds_stock_capabilities("docker") is True
+    assert off.adds_stock_capabilities("local") is False
+    off.capabilities = ["with_stack"]
+    assert off.adds_stock_capabilities("docker") is False
     assert cfg.export_format == "excel"
     assert cfg.export_excel is True
     assert cfg.export_csv is False
@@ -1251,6 +1257,32 @@ def test_resolve_tracelens_checkout_rejects_a_checkout_without_the_tool(
 SERVER_ENV = {"PYTHONPATH": "/site:/user", "TRACELENS_SHAPE_DISCOVERY": "1"}
 
 
+@pytest.mark.real_tracelens_patch
+def test_tracelens_in_docker_without_auto_patch_turns_on_stock_capabilities(
+    tmp_path, monkeypatch
+):
+    output = _tracelens_output(
+        kind="tracelens_patch.detect",
+        available={
+            "with_stack": {"source": "upstream", "env": {"A": "1"}},
+            "graph_capture_trace": {"source": "patch", "server_args": ["--g"]},
+            "kernel_shapes": {"source": "tool", "env": {"B": "1"}},
+        },
+    )
+    seen = _fake_docker(monkeypatch, output)
+
+    tracelens, _ = TraceLensInferencePipeline(
+        _docker_vllm_config(auto_patch_runtime=False)
+    )._tracelens_capabilities(
+        tmp_path / "workspace", {"tracelens_tool": "/src/TraceLens/tracelens_patch"}
+    )
+
+    assert "detect" in next(cmd for cmd in seen if cmd[:2] == ["docker", "run"])
+    assert tracelens["enabled"] == ["with_stack"]
+    assert tracelens["ready"] is True
+    assert tracelens["layer"]["env"] == {"A": "1"}
+
+
 def _server_env_mode(tmp_path, monkeypatch, script):
     monkeypatch.delenv("TRACELENS_SHAPE_DISCOVERY", raising=False)
     monkeypatch.setattr(
@@ -1338,6 +1370,14 @@ def test_agentx_local_turns_on_listed_capabilities(tmp_path):
 
     assert request["capabilities"] == ["kernel_shapes", "detailed_annotations"]
     assert "prepare" not in request
+
+
+def test_agentx_docker_without_auto_patch_adds_stock_capabilities(tmp_path):
+    request = _agentx_tracelens(tmp_path, "docker", auto_patch_runtime=False)
+
+    assert request["capabilities"] == ["detailed_annotations"]
+    assert request["stock"] is True
+    assert "stock" not in _agentx_tracelens(tmp_path / "local", "local")
 
 
 def test_agentx_docker_reads_the_image_receipt(tmp_path):

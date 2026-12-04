@@ -141,25 +141,27 @@ def tracelens_capabilities(
     receipt = tracelens.get("receipt")
     capabilities = tracelens.get("capabilities", tracelens_layer.DEFAULT_CAPABILITIES)
     try:
-        if tracelens.get("prepare"):
-            args = tracelens_layer.apply_command(
-                tool, framework, "copy", receipt, tracelens.get("site")
-            )
-        elif receipt and Path(receipt).is_file():
+        if receipt and Path(receipt).is_file() and not tracelens.get("prepare"):
             try:
                 out = json.loads(Path(receipt).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise tracelens_layer.TraceLensToolError(
                     f"cannot read TraceLens receipt {receipt}: {exc}"
                 ) from exc
-            return tracelens_layer.select(out, capabilities)
         else:
-            args = tracelens_layer.detect_command(
-                tool, framework, tracelens.get("tools_dir")
+            if tracelens.get("prepare"):
+                args = tracelens_layer.apply_command(
+                    tool, framework, "copy", receipt, tracelens.get("site")
+                )
+            else:
+                args = tracelens_layer.detect_command(
+                    tool, framework, tracelens.get("tools_dir")
+                )
+            out = tracelens_layer.run_tool(
+                [*prefix, *args], timeout=timeout, env=tool_env, cwd=location
             )
-        out = tracelens_layer.run_tool(
-            [*prefix, *args], timeout=timeout, env=tool_env, cwd=location
-        )
+        if tracelens.get("stock"):
+            capabilities = tracelens_layer.stock(out, capabilities)
         return tracelens_layer.select(out, capabilities)
     except tracelens_layer.TraceLensToolError as exc:
         raise RuntimeError(

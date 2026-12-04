@@ -480,7 +480,8 @@ class TraceLensInferencePipeline:
         run_mode = self.config.run_mode
         patches = self.tl_config.patches(run_mode)
         requested = self.tl_config.requested_capabilities(run_mode)
-        if not requested:
+        add_stock = self.tl_config.adds_stock_capabilities(run_mode)
+        if not requested and not add_stock:
             summary = (
                 "TraceLens left the framework as installed: auto_patch_runtime is "
                 "off and no capabilities are listed"
@@ -531,6 +532,8 @@ class TraceLensInferencePipeline:
 
         out = tracelens_layer.run_tool(command, timeout=TRACELENS_TOOL_TIMEOUT_SECONDS)
         (state / "patch.json").write_text(json.dumps(out, indent=2) + "\n")
+        if add_stock:
+            requested = tracelens_layer.stock(out, requested)
         tracelens = tracelens_layer.select(out, requested)
         logger.info("TraceLens: %s", tracelens["summary"])
         logger.info(

@@ -206,11 +206,13 @@ which mirrors the installed framework into `<workspace>/tracelens/site` and
 patches the mirror, then launches the server with that site first on
 `PYTHONPATH`. The installed packages are not modified.
 
-Without patching, Magpie turns on only the capabilities you list in
-`capabilities`, using `tracelens_patch detect`, which reports what the runtime
-already has without patching. With nothing listed, Magpie does not run
-TraceLens's tool, needs no TraceLens checkout, and adds no TraceLens flags or
-environment to the server.
+Without patching, Magpie uses `tracelens_patch detect`, which reports what the
+runtime already has without patching, and turns on the capabilities you list in
+`capabilities`. With nothing listed, a Docker run turns on the ones the stock
+framework provides (`source: upstream`); TraceLens tools such as the shape
+profiler load only when you list them. A local run with nothing listed does not
+run TraceLens's tool, needs no TraceLens checkout, and adds no TraceLens flags
+or environment to the server.
 
 TraceLens reports each capability as available, with how to turn it on, or
 unavailable, with why. Magpie turns on the ones listed in `capabilities`

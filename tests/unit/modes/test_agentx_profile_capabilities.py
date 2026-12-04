@@ -107,6 +107,13 @@ def test_detect_selects_the_requested_capabilities(tmp_path):
     assert record["argv"] == ["detect", "--framework", "sglang"]
 
 
+def test_stock_adds_capabilities_the_unpatched_framework_has(tmp_path):
+    _tool(tmp_path)
+    _package(tmp_path, "vllm")
+    result = _select(tmp_path, capabilities=["detailed_annotations"], stock=True)
+    assert result["enabled"] == ["detailed_annotations", "with_stack"]
+
+
 def test_detect_looks_for_tools_in_the_given_directory(tmp_path):
     _tool(tmp_path)
     _package(tmp_path, "vllm")

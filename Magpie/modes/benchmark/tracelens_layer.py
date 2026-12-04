@@ -104,6 +104,17 @@ def _strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
+def stock(out: Any, requested: Iterable[str] = ()) -> list[str]:
+    """``requested`` plus the capabilities the unpatched framework already has."""
+    names = list(requested)
+    available = out.get("available") if isinstance(out, dict) else None
+    for name in DEFAULT_CAPABILITIES:
+        spec = (available or {}).get(name)
+        if isinstance(spec, dict) and spec.get("source") == "upstream":
+            names += [name] if name not in names else []
+    return names
+
+
 def select(out: Any, capabilities: Iterable[str]) -> dict[str, Any]:
     """Merge the requested capabilities TraceLens reports available into a layer."""
     if not isinstance(out, dict) or out.get("kind") not in _OUTPUT_KINDS:

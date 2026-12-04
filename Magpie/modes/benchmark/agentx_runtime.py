@@ -1050,6 +1050,8 @@ def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
         "commit": checkout.commit,
         "capabilities": capabilities,
     }
+    if tl_config.adds_stock_capabilities(config.run_mode):
+        request["stock"] = True
     if config.run_mode == "docker":
         request.update(receipt=IMAGE_RECEIPT, tools_dir=IMAGE_TOOLS)
     elif tl_config.patches(config.run_mode):

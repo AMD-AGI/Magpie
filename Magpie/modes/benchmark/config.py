@@ -189,7 +189,8 @@ class TraceLensConfig:
             then a cached clone).
         tracelens_ref: TraceLens ref for the cached clone (default: main).
         capabilities: TraceLens capabilities to turn on when the runtime has them
-            (default: all that Magpie knows when patching, none otherwise).
+            (default: all that Magpie knows when patching; without patching,
+            the stock ones for Docker runs and none for local runs).
         require_ready: Fail when a requested capability is unavailable.
         extension_wheel_path: Optional local TraceLens extension wheel to install
             as a final layer on the TraceLens-ready runtime image.
@@ -281,6 +282,14 @@ class TraceLensConfig:
         if self.patches(run_mode):
             return list(DEFAULT_TRACELENS_CAPABILITIES)
         return []
+
+    def adds_stock_capabilities(self, run_mode: str) -> bool:
+        """Unpatched Docker runs still turn on what the stock framework has."""
+        return (
+            self.capabilities is None
+            and not self.patches(run_mode)
+            and run_mode != "local"
+        )
 
     @staticmethod
     def _normalize_analysis_stages(value: Any) -> List[str]:

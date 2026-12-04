@@ -92,7 +92,8 @@ benchmark:
       tracelens_repo_path: null     # Optional checkout; otherwise use the cache
       tracelens_ref: main           # Branch, tag, or commit for the cached clone
       capabilities:                 # TraceLens capabilities to turn on if available
-                                    # (default: these when patching, none otherwise)
+                                    # (default: these when patching; otherwise
+                                    # the stock ones for Docker, none for local)
         - detailed_annotations
         - graph_capture_trace
         - record_shapes
