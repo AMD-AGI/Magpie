@@ -441,6 +441,11 @@ def read_launch_evidence(config: BenchmarkConfig, workspace: Path) -> dict[str, 
     expected_env = {name: overrides["env"].get(name) for name in names}
     if evidence.get("effective_env") != expected_env:
         raise ValueError("AgentX effective server environment mismatch")
+    prepended = evidence.get("prepended_env", {})
+    if not isinstance(prepended, dict) or any(
+        not isinstance(value, str) for value in prepended.values()
+    ):
+        raise ValueError("AgentX prepended server environment evidence is invalid")
     if not isinstance(evidence.get("base_env"), dict) or set(
         evidence["base_env"]
     ) != set(names):
@@ -528,12 +533,14 @@ def prepare_server_launch(
     workspace: Path,
     *,
     server_spec: dict[str, Any] | None = None,
+    env_prepend: dict[str, list[str]] | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, Any]]:
     """Attest a Magpie-owned server in its actual runtime, after setup.
 
     The caller immediately spawns the returned argv/environment. This function
     must run inside the serving container for Docker jobs. The client never
     invokes it, so client setup cannot overwrite the server's receipt.
+    ``env_prepend`` path entries go in front of the overridden values.
     """
     workspace.mkdir(parents=True, exist_ok=True)
     receipt = workspace / "agentx_server_launch.json"
@@ -567,6 +574,12 @@ def prepare_server_launch(
         # where the environment already carries one -- the recipe's env is already in it by now.
         if name not in request["unset_env"]:
             child_env.setdefault(name, value)
+    effective_env = {name: child_env.get(name) for name in touched}
+    for name, entries in (env_prepend or {}).items():
+        rest = child_env.get(name, "").split(os.pathsep)
+        child_env[name] = os.pathsep.join(
+            [*entries, *(part for part in rest if part and part not in entries)]
+        )
 
     sources = {}
     for name, expected in request["source_files"].items():
@@ -597,7 +610,7 @@ def prepare_server_launch(
         "base_argv": list(argv),
         "effective_argv": effective,
         "base_env": base_env,
-        "effective_env": {name: child_env.get(name) for name in touched},
+        "effective_env": effective_env,
         "overrides_sha256": digest(request),
         "source_files": sources,
         "absent_source_files": request["absent_source_files"],
@@ -608,6 +621,8 @@ def prepare_server_launch(
             if _recorded_runtime_name(name)
         },
     }
+    if env_prepend:
+        evidence["prepended_env"] = {name: child_env[name] for name in env_prepend}
     if server_spec is not None:
         if server_spec.get("torch_profiler"):
             evidence["torch_profiler"] = server_spec["torch_profiler"]

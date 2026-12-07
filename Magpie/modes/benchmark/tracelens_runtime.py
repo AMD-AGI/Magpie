@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
 from .config import BenchmarkConfig
-from .tracelens_layer import IMAGE_RECEIPT, TOOL_DIR_NAME
+from .tracelens_layer import IMAGE_RECEIPT, SCHEMA, TOOL_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -31,18 +32,24 @@ TRACELENS_GIT_TIMEOUT_SECONDS = 300
 TRACELENS_IMAGE_TOOL = "/opt/tracelens/tracelens_patch"
 _SYNCED: Dict[tuple, "TraceLensCheckout"] = {}
 
+TRACELENS_LABEL = "org.opencontainers.image.tracelens"
+EXTENSION_SHA256_LABEL = "org.opencontainers.image.tracelens-extension.sha256"
+
 TRACELENS_RUNTIME_DOCKERFILE = f"""\
 ARG BASE_IMAGE
 FROM ${{BASE_IMAGE}}
 ARG FRAMEWORK
 ARG TRACELENS_COMMIT
+ARG BASE_IMAGE_ID
 COPY . /opt/tracelens/src
 RUN TRACELENS_COMMIT="${{TRACELENS_COMMIT}}" python3 /opt/tracelens/src/{TOOL_DIR_NAME} \\
         apply --framework "${{FRAMEWORK}}" --mode in-place --receipt {IMAGE_RECEIPT} \\
     && cp -r /opt/tracelens/src/{TOOL_DIR_NAME} {TRACELENS_IMAGE_TOOL} \\
     && python3 -m pip install --no-cache-dir /opt/tracelens/src \\
     && rm -rf /opt/tracelens/src
-LABEL org.opencontainers.image.tracelens.commit=${{TRACELENS_COMMIT}}
+LABEL {TRACELENS_LABEL}.commit=${{TRACELENS_COMMIT}} \\
+      {TRACELENS_LABEL}.framework=${{FRAMEWORK}} \\
+      {TRACELENS_LABEL}.base-image-id=${{BASE_IMAGE_ID}}
 WORKDIR /workspace
 """
 
@@ -136,8 +143,12 @@ def _locked(path: Path) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _sync_cached_checkout(cache_path: Path, ref: str) -> None:
-    """Point the cached clone at ``ref``; reuse it offline if fetching fails."""
+def _cached_ref(ref: str) -> str:
+    return "refs/magpie/" + hashlib.sha256(ref.encode()).hexdigest()[:16]
+
+
+def _fetch_commit(cache_path: Path, ref: str) -> str:
+    """Fetch ``ref`` into the cached clone; offline, reuse its last fetched commit."""
     repo_url = os.environ.get("TRACELENS_REPO_URL", TRACELENS_REPO_URL)
     if not (cache_path / ".git").exists():
         if cache_path.exists() and any(cache_path.iterdir()):
@@ -152,12 +163,36 @@ def _sync_cached_checkout(cache_path: Path, ref: str) -> None:
     try:
         _git(cache_path, "fetch", "--quiet", "--depth", "1", "origin", ref)
     except RuntimeError as exc:
-        if _has_tool(cache_path):
-            logger.warning("Using the cached TraceLens checkout: %s", exc)
-            return
+        cached = _git(
+            cache_path,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            _cached_ref(ref) + "^{commit}",
+            check=False,
+        )
+        if cached:
+            logger.warning(
+                "Using the cached TraceLens %s (%s): %s", ref, cached[:12], exc
+            )
+            return cached
         raise RuntimeError(f"Cannot fetch TraceLens {ref!r}: {exc}") from exc
-    _git(cache_path, "checkout", "--quiet", "--force", "--detach", "FETCH_HEAD")
-    _git(cache_path, "clean", "--quiet", "-fdx")
+    commit = _git(cache_path, "rev-parse", "FETCH_HEAD^{commit}")
+    _git(cache_path, "update-ref", _cached_ref(ref), commit)
+    return commit
+
+
+def _commit_checkout(cache_path: Path, commit: str) -> Path:
+    """A worktree of ``commit`` that nothing ever checks anything else out into."""
+    path = cache_path.parent / f"{cache_path.name}-commits" / commit
+    if not path.is_dir():
+        partial = path.with_name(commit + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        _git(cache_path, "worktree", "prune")
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        _git(cache_path, "worktree", "add", "--quiet", "--detach", str(partial), commit)
+        _git(cache_path, "worktree", "move", str(partial), str(path))
+    return path.resolve()
 
 
 def resolve_tracelens_checkout(
@@ -183,19 +218,19 @@ def resolve_tracelens_checkout(
 
     cache_path = _tracelens_cache_path()
     key = (str(cache_path), ref)
-    if key in _SYNCED and _has_tool(cache_path):
+    if key in _SYNCED and _has_tool(_SYNCED[key].path):
         return _SYNCED[key]
     with _locked(cache_path):
-        _sync_cached_checkout(cache_path, ref)
-        if not _has_tool(cache_path):
-            raise RuntimeError(
-                f"TraceLens {ref!r} has no {TOOL_DIR_NAME}/. Set "
-                "profiler.tracelens.tracelens_ref to a TraceLens branch or commit "
-                "that includes it, or set tracelens_repo_path."
-            )
-        path = cache_path.resolve()
-        _SYNCED[key] = TraceLensCheckout(path, _checkout_identity(path), f"cache@{ref}")
-        return _SYNCED[key]
+        commit = _fetch_commit(cache_path, ref)
+        path = _commit_checkout(cache_path, commit)
+    if not _has_tool(path):
+        raise RuntimeError(
+            f"TraceLens {ref!r} has no {TOOL_DIR_NAME}/. Set "
+            "profiler.tracelens.tracelens_ref to a TraceLens branch or commit "
+            "that includes it, or set tracelens_repo_path."
+        )
+    _SYNCED[key] = TraceLensCheckout(path, commit, f"cache@{ref}")
+    return _SYNCED[key]
 
 
 def derive_tracelens_image_tag(framework: str, base_image_id: str, tracelens_commit: str) -> str:
@@ -304,7 +339,7 @@ RUN python3 -m pip install --no-cache-dir --no-deps /tmp/{staged_name} \\
     && rm -f /tmp/{staged_name}
 ENV TL_EXTENSION={module}
 LABEL org.opencontainers.image.tracelens-extension.module={module}
-LABEL org.opencontainers.image.tracelens-extension.sha256={wheel_sha256}
+LABEL {EXTENSION_SHA256_LABEL}={wheel_sha256}
 RUN python3 -c "import importlib; importlib.import_module('{module}')" \\
     && TL_EXTENSION={module} python3 -c "{arch_check}"
 WORKDIR /workspace
@@ -375,9 +410,73 @@ def docker_image_id(image: str) -> str:
     return image_id
 
 
+def docker_image_labels(image: str) -> Dict[str, str]:
+    proc = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        labels = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except ValueError:
+        labels = None
+    return labels if isinstance(labels, dict) else {}
+
+
+def read_image_receipt(image: str) -> Optional[Dict[str, Any]]:
+    try:
+        proc = subprocess.run(
+            ["docker", "run", "--rm", "--network", "none", "--entrypoint", "cat"]
+            + [image, IMAGE_RECEIPT],
+            capture_output=True,
+            text=True,
+            timeout=TRACELENS_GIT_TIMEOUT_SECONDS,
+        )
+        receipt = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
+        receipt = None
+    return receipt if isinstance(receipt, dict) else None
+
+
+def _runtime_labels(framework: str, base_image_id: str, commit: str) -> Dict[str, str]:
+    return {
+        f"{TRACELENS_LABEL}.commit": commit,
+        f"{TRACELENS_LABEL}.framework": framework,
+        f"{TRACELENS_LABEL}.base-image-id": base_image_id,
+    }
+
+
+def _reusable_image(image: str, labels: Dict[str, str], result: Dict[str, Any]) -> bool:
+    """True when ``image`` exists, carries ``labels`` and has a TraceLens receipt."""
+    if not docker_image_exists(image):
+        return False
+    actual = docker_image_labels(image)
+    stale = next(
+        (
+            f"{image} has {name}={actual.get(name)!r}, expected {value!r}"
+            for name, value in labels.items()
+            if actual.get(name) != value
+        ),
+        None,
+    )
+    if stale is None:
+        receipt = read_image_receipt(image) or {}
+        if (receipt.get("kind"), receipt.get("schema")) != (
+            "tracelens_patch.receipt",
+            SCHEMA,
+        ):
+            stale = f"{image} has no usable TraceLens receipt at {IMAGE_RECEIPT}"
+    if stale is None:
+        return True
+    logger.warning("Rebuilding a stale TraceLens image: %s", stale)
+    result.setdefault("stale_images", []).append(stale)
+    return False
+
+
 def _build_runtime_image(
     framework: str,
     base_image: str,
+    base_image_id: str,
     derived_image: str,
     checkout: TraceLensCheckout,
 ) -> list[str]:
@@ -392,6 +491,8 @@ def _build_runtime_image(
         f"FRAMEWORK={framework}",
         "--build-arg",
         f"TRACELENS_COMMIT={checkout.commit}",
+        "--build-arg",
+        f"BASE_IMAGE_ID={base_image_id}",
         "-t",
         derived_image,
         str(checkout.path),
@@ -491,15 +592,23 @@ def prepare_tracelens_runtime_image(
         )
     result.update({"image": derived_image, "public_runtime_image": public_image})
 
+    labels = _runtime_labels(config.framework, base_image_id, checkout.commit)
+    derived_labels = dict(labels)
+    if extension:
+        derived_labels[EXTENSION_SHA256_LABEL] = extension["sha256"]
     force = tl_config.runtime_patch_force_rebuild
-    if docker_image_exists(derived_image) and not force:
+    if not force and _reusable_image(derived_image, derived_labels, result):
         result["reason"] = "derived image already exists"
         return result
 
     public_built = False
-    if force or not docker_image_exists(public_image):
+    if (
+        force
+        or public_image == derived_image
+        or not _reusable_image(public_image, labels, result)
+    ):
         result["command"] = _build_runtime_image(
-            config.framework, base_image, public_image, checkout
+            config.framework, base_image, base_image_id, public_image, checkout
         )
         public_built = True
 

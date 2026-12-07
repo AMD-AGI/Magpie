@@ -813,6 +813,8 @@ def _execute_local(request: dict[str, Any]) -> dict[str, Any]:
             tracelens_layer.require(
                 tracelens, ["detailed_annotations"], "AgentX detailed annotations"
             )
+            if (request.get("tracelens") or {}).get("require_ready"):
+                tracelens_layer.require_ready(tracelens, "AgentX profiling")
             spec = profile_server_spec(
                 _validate_spec(request.get("base_server_spec")),
                 request["profile"],
@@ -822,7 +824,6 @@ def _execute_local(request: dict[str, Any]) -> dict[str, Any]:
                 launch_overrides=request.get("overrides"),
             )
             server_env.update(spec.get("env", {}))
-            tracelens_layer.prepend_env(server_env, tracelens["layer"])
             argv, server_env, _evidence = prepare_server_launch(
                 spec["argv"],
                 server_env,
@@ -830,6 +831,7 @@ def _execute_local(request: dict[str, Any]) -> dict[str, Any]:
                 spec["framework"],
                 workspace,
                 server_spec=spec,
+                env_prepend=tracelens["layer"]["env_prepend"],
             )
         admin_key = None
         if spec["framework"] == "sglang" and request.get("profile"):
@@ -1049,6 +1051,7 @@ def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
         "tool": str(checkout.tool.resolve()),
         "commit": checkout.commit,
         "capabilities": capabilities,
+        "require_ready": tl_config.require_ready,
     }
     if tl_config.adds_stock_capabilities(config.run_mode):
         request["stock"] = True

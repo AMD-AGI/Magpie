@@ -93,7 +93,9 @@ benchmark:
       tracelens_ref: main           # Branch, tag, or commit for the cached clone
       capabilities:                 # TraceLens capabilities to turn on if available
                                     # (default: these when patching; otherwise
-                                    # the stock ones for Docker, none for local)
+                                    # the stock ones for Docker, none for local;
+                                    # see "Migrating local runs" in
+                                    # profiling-options.md)
         - detailed_annotations
         - graph_capture_trace
         - record_shapes
@@ -101,6 +103,7 @@ benchmark:
         - kernel_shapes
         - trace_markers
       require_ready: false          # Fail when a requested capability is unavailable
+                                    # (fixed-sequence and AgentX)
       extension_wheel_path: null    # Optional local TraceLens extension wheel
       cli_timeout_seconds: 2400     # TraceLens postprocess timeout per command
       export_format: csv            # "csv" or "excel"

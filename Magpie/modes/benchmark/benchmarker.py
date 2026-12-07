@@ -1189,12 +1189,24 @@ class BenchmarkMode:
         except OSError as e:
             logger.warning(f"Could not remove symlink {symlink}: {e}")
 
+    def _is_magpie_script(self, benchmark_script: str) -> bool:
+        """Magpie's own script, run in place or as the copy in an older InferenceX."""
+        support_dir = Path(__file__).parents[2] / "scripts/benchmark"
+        script = Path(benchmark_script)
+        if script.parent == support_dir:
+            return True
+        bundled = support_dir / script.name
+        copied = Path(self.config.inferencex_path or ".") / script
+        try:
+            return bundled.is_file() and copied.read_bytes() == bundled.read_bytes()
+        except OSError:
+            return False
+
     def _add_server_env(self, env_vars: dict[str, str], benchmark_script: str) -> None:
         """Magpie's scripts apply ``MAGPIE_SERVER_ENV_<NAME>`` to the server only."""
         if not self._server_env:
             return
-        support_dir = Path(__file__).parents[2] / "scripts/benchmark"
-        if Path(benchmark_script).parent == support_dir:
+        if self._is_magpie_script(benchmark_script):
             env_vars.update(
                 {f"MAGPIE_SERVER_ENV_{k}": v for k, v in self._server_env.items()}
             )

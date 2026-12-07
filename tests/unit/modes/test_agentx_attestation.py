@@ -86,6 +86,29 @@ def test_server_preparation_applies_candidate_without_changing_client_environmen
     assert read_launch_evidence(_config(spec, overrides), tmp_path) == evidence
 
 
+def test_tracelens_path_goes_ahead_of_a_pythonpath_override(tmp_path):
+    overrides = {"version": 1, "env": {"PYTHONPATH": "/operator/source"}}
+    spec = {"argv": [sys.executable, "-m", "sglang.launch_server"]}
+    environment = {"PATH": os.environ["PATH"], "PYTHONPATH": "/recipe"}
+
+    _, server_env, evidence = prepare_server_launch(
+        spec["argv"],
+        environment,
+        overrides,
+        "sglang",
+        tmp_path,
+        server_spec=spec,
+        env_prepend={"PYTHONPATH": ["/tracelens/site"]},
+    )
+
+    assert server_env["PYTHONPATH"] == "/tracelens/site:/operator/source"
+    assert evidence["effective_env"] == {"PYTHONPATH": "/operator/source"}
+    assert evidence["prepended_env"] == {
+        "PYTHONPATH": "/tracelens/site:/operator/source"
+    }
+    assert read_launch_evidence(_config(spec, overrides), tmp_path) == evidence
+
+
 def test_empty_candidate_still_attests_managed_server(tmp_path):
     spec = {"argv": [sys.executable, "-m", "sglang.launch_server"]}
     _, _, evidence = prepare_server_launch(

@@ -1,6 +1,7 @@
 import csv
 import gzip
 import json
+import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -498,17 +499,47 @@ def _tracelens_checkout(tmp_path):
 class FakeDocker:
     """Images that exist locally, plus every docker build Magpie runs."""
 
+    RECEIPT = {"kind": "tracelens_patch.receipt", "schema": tracelens_layer.SCHEMA}
+
     def __init__(self, monkeypatch, images=()):
         self.images = set(images)
+        self.labels = {}
+        self.receipts = {}
         self.builds = []
         monkeypatch.setattr(tracelens_runtime, "docker_image_exists", self.exists)
         monkeypatch.setattr(
             tracelens_runtime, "docker_image_id", lambda image: "sha256:base"
         )
+        monkeypatch.setattr(
+            tracelens_runtime, "docker_image_labels", lambda i: self.labels.get(i, {})
+        )
+        monkeypatch.setattr(tracelens_runtime, "read_image_receipt", self.receipts.get)
         monkeypatch.setattr(tracelens_runtime.subprocess, "run", self.run)
 
     def exists(self, image):
         return image in self.images
+
+    def _built(self, image, cmd, dockerfile):
+        args = dict(
+            cmd[i + 1].split("=", 1)
+            for i, token in enumerate(cmd)
+            if token == "--build-arg"
+        )
+        labels = dict(self.labels.get(args["BASE_IMAGE"], {}))
+        if "TRACELENS_COMMIT" in args:
+            labels.update(
+                tracelens_runtime._runtime_labels(
+                    args["FRAMEWORK"], args["BASE_IMAGE_ID"], args["TRACELENS_COMMIT"]
+                )
+            )
+            self.receipts[image] = self.RECEIPT
+        else:
+            self.receipts[image] = self.receipts.get(args["BASE_IMAGE"])
+        for line in dockerfile.splitlines():
+            if line.startswith(f"LABEL {tracelens_runtime.EXTENSION_SHA256_LABEL}="):
+                name, value = line[len("LABEL ") :].split("=", 1)
+                labels[name] = value
+        self.labels[image] = labels
 
     def run(self, cmd, **kwargs):
         if cmd[0] == "git":
@@ -520,7 +551,9 @@ class FakeDocker:
             build["dockerfile"] = (context / "Dockerfile").read_text()
             build["context_files"] = sorted(path.name for path in context.iterdir())
         self.builds.append(build)
-        self.images.add(cmd[cmd.index("-t") + 1])
+        image = cmd[cmd.index("-t") + 1]
+        self.images.add(image)
+        self._built(image, cmd, build["dockerfile"])
         return subprocess.CompletedProcess(cmd, 0, stdout="built\n")
 
 
@@ -588,7 +621,9 @@ def test_prepare_tracelens_runtime_image_honors_custom_tag_and_force(
     cfg = _runtime_config(
         tmp_path, runtime_patch_image_tag="example/custom-tracelens:latest"
     )
-    docker = FakeDocker(monkeypatch, images={"example/custom-tracelens:latest"})
+    docker = FakeDocker(monkeypatch)
+    prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+    docker.builds.clear()
 
     result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
     assert result["image"] == "example/custom-tracelens:latest"
@@ -598,6 +633,31 @@ def test_prepare_tracelens_runtime_image_honors_custom_tag_and_force(
     result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
     assert result["built"] is True
     assert len(docker.builds) == 1
+
+
+@pytest.mark.parametrize("problem", ["old-labels", "no-receipt"])
+def test_prepare_tracelens_runtime_image_rebuilds_a_stale_custom_tag(
+    tmp_path, monkeypatch, problem
+):
+    tag = "example/custom-tracelens:latest"
+    cfg = _runtime_config(tmp_path, runtime_patch_image_tag=tag)
+    docker = FakeDocker(monkeypatch, images={tag})
+    if problem == "no-receipt":
+        commit = resolve_tracelens_checkout(str(tmp_path / "TraceLens")).commit
+        docker.labels[tag] = tracelens_runtime._runtime_labels(
+            "sglang", "sha256:base", commit
+        )
+    else:
+        docker.labels[tag] = {f"{tracelens_runtime.TRACELENS_LABEL}.commit": "old"}
+        docker.receipts[tag] = FakeDocker.RECEIPT
+
+    result = prepare_tracelens_runtime_image(cfg, base_image=cfg.docker_image)
+
+    assert result["built"] is True
+    assert result["image"] == tag
+    [stale] = result["stale_images"]
+    assert ("receipt" in stale) is (problem == "no-receipt")
+    assert docker.receipts[tag] == FakeDocker.RECEIPT
 
 
 def test_prepare_tracelens_runtime_image_without_auto_patch_keeps_base_image(
@@ -995,6 +1055,24 @@ def test_tracelens_without_auto_patch_detects_only_listed_capabilities(tmp_path)
 
 
 @pytest.mark.real_tracelens_patch
+def test_tracelens_local_tool_runs_with_the_serving_environment(tmp_path):
+    tool = _stub_tool(tmp_path, kind="tracelens_patch.detect")
+    (tool / "__main__.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "(Path(__file__).parent / 'pythonpath').write_text(os.environ['PYTHONPATH'])\n"
+        + STUB_TOOL
+    )
+    cfg = _local_sglang_config(tmp_path, capabilities=["graph_capture_trace"])
+    cfg.envs["PYTHONPATH"] = "/serving/sglang"
+
+    TraceLensInferencePipeline(cfg)._tracelens_capabilities(
+        tmp_path / "workspace", {"tracelens_tool": str(tool)}
+    )
+
+    assert (tool / "pythonpath").read_text() == "/serving/sglang"
+
+
+@pytest.mark.real_tracelens_patch
 @pytest.mark.parametrize("tracelens", [{}, {"auto_patch_runtime": False}])
 def test_tracelens_local_run_is_left_alone_without_opt_in(tmp_path, tracelens):
     cfg = _local_sglang_config(tmp_path, **tracelens)
@@ -1171,39 +1249,69 @@ def _git_checkout_stub(monkeypatch, commit="c" * 40):
     return calls
 
 
-def test_resolve_tracelens_checkout_syncs_the_cache_to_the_ref(tmp_path, monkeypatch):
-    monkeypatch.delenv("TRACELENS_REPO_PATH", raising=False)
-    monkeypatch.delenv("TRACELENS_PATH", raising=False)
-    monkeypatch.delenv("TRACELENS_REPO_URL", raising=False)
+def _tracelens_remote(tmp_path):
+    """A git remote whose branches ``a`` and ``b`` hold different tool files."""
+    remote = tmp_path / "remote"
+    (remote / "tracelens_patch").mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(remote),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "--quiet")
+    commits = {}
+    for ref in ("a", "b"):
+        (remote / "tracelens_patch" / "__main__.py").write_text(ref)
+        git("add", "-A")
+        git("commit", "--quiet", "-m", ref)
+        git("branch", ref)
+        commits[ref] = git("rev-parse", "HEAD")
+    return remote, commits
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_cached_checkouts_stay_tied_to_their_ref(tmp_path, monkeypatch):
+    for name in ("TRACELENS_REPO_PATH", "TRACELENS_PATH"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    calls = _git_checkout_stub(monkeypatch)
-    cache_path = (tmp_path / "cache" / "magpie" / "TraceLens").resolve()
+    monkeypatch.setattr(tracelens_runtime, "_SYNCED", {})
+    remote, commits = _tracelens_remote(tmp_path)
+    monkeypatch.setenv("TRACELENS_REPO_URL", remote.as_uri())
 
-    checkout = resolve_tracelens_checkout(ref="feat/tracelens-patch-cli")
+    def tool_text(checkout):
+        return (checkout.tool / "__main__.py").read_text()
 
-    assert checkout.path == cache_path
-    assert checkout.commit == "c" * 40
-    assert checkout.source == "cache@feat/tracelens-patch-cli"
-    commands = [cmd[3:] for cmd in calls]
-    assert [
-        "remote",
-        "add",
-        "origin",
-        "https://github.com/AMD-AGI/TraceLens.git",
-    ] in commands
-    assert [
-        "fetch",
-        "--quiet",
-        "--depth",
-        "1",
-        "origin",
-        "feat/tracelens-patch-cli",
-    ] in commands
-    assert ["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"] in commands
+    first_a = resolve_tracelens_checkout(ref="a")
+    b = resolve_tracelens_checkout(ref="b")
+    assert resolve_tracelens_checkout(ref="a") is first_a
+    tracelens_runtime._SYNCED.clear()
+    again_a = resolve_tracelens_checkout(ref="a")
 
-    calls.clear()
-    assert resolve_tracelens_checkout(ref="feat/tracelens-patch-cli") is checkout
-    assert calls == []
+    assert (first_a.commit, tool_text(first_a)) == (commits["a"], "a")
+    assert (b.commit, tool_text(b)) == (commits["b"], "b")
+    assert (again_a.commit, tool_text(again_a)) == (commits["a"], "a")
+    assert again_a.path == first_a.path != b.path
+    assert first_a.source == "cache@a"
+
+    remote.rename(tmp_path / "gone")
+    tracelens_runtime._SYNCED.clear()
+    offline_b = resolve_tracelens_checkout(ref="b")
+    assert (offline_b.commit, tool_text(offline_b)) == (commits["b"], "b")
+    with pytest.raises(RuntimeError, match="Cannot fetch TraceLens 'c'"):
+        resolve_tracelens_checkout(ref="c")
 
 
 def test_resolve_tracelens_checkout_uses_an_explicit_path_as_is(tmp_path, monkeypatch):
@@ -1326,6 +1434,22 @@ def test_tracelens_server_env_goes_only_to_the_server_in_magpie_scripts(
     assert mode.config.envs == {"PYTHONPATH": "/user"}
 
 
+def test_tracelens_server_env_goes_only_to_the_server_in_copied_magpie_scripts(
+    tmp_path, monkeypatch
+):
+    scripts = Path(tracelens_runtime.__file__).parents[2] / "scripts/benchmark"
+    (tmp_path / "benchmarks").mkdir()
+    shutil.copy2(scripts / "vllm_mi300x.sh", tmp_path / "benchmarks" / "vllm_mi300x.sh")
+    mode = _server_env_mode(tmp_path, monkeypatch, "benchmarks/vllm_mi300x.sh")
+
+    _, local = mode._build_local_command(tmp_path / "ws", "mi300x")
+    docker = _docker_env(mode._build_docker_command("img", tmp_path / "ws", "mi300x"))
+
+    for env in (local, docker):
+        assert env["MAGPIE_SERVER_ENV_PYTHONPATH"] == "/site:/user"
+        assert env["PYTHONPATH"] == "/user"
+
+
 def test_tracelens_server_env_falls_back_to_the_whole_script_elsewhere(
     tmp_path, monkeypatch, caplog
 ):
@@ -1355,6 +1479,13 @@ def test_agentx_local_detects_detailed_annotations_only_by_default(tmp_path):
 
     assert request["capabilities"] == ["detailed_annotations"]
     assert not {"prepare", "receipt", "site"} & set(request)
+    assert request["require_ready"] is False
+
+
+def test_agentx_forwards_require_ready(tmp_path):
+    request = _agentx_tracelens(tmp_path, "docker", require_ready=True)
+
+    assert request["require_ready"] is True
 
 
 def test_agentx_local_patches_only_when_asked(tmp_path):

@@ -499,8 +499,16 @@ class TraceLensInferencePipeline:
         state = workspace / "tracelens"
         state.mkdir(parents=True, exist_ok=True)
 
+        tool_env = None
         if self.config.is_local:
-            python = shutil.which("python3") or sys.executable
+            server_base_env = dict(os.environ)
+            tool_env = {
+                **server_base_env,
+                **{name: str(value) for name, value in self.config.envs.items()},
+            }
+            python = (
+                shutil.which("python3", path=tool_env.get("PATH")) or sys.executable
+            )
             if patches:
                 args = tracelens_layer.apply_command(
                     tool,
@@ -512,7 +520,6 @@ class TraceLensInferencePipeline:
             else:
                 args = tracelens_layer.detect_command(tool, framework)
             command = [python, *args]
-            server_base_env = dict(os.environ)
         else:
             image = str(self.config.docker_image)
             command = ["docker", "run", "--rm", "--network", "none", "--entrypoint"]
@@ -530,7 +537,9 @@ class TraceLensInferencePipeline:
                 ]
             server_base_env = docker_image_env(image)
 
-        out = tracelens_layer.run_tool(command, timeout=TRACELENS_TOOL_TIMEOUT_SECONDS)
+        out = tracelens_layer.run_tool(
+            command, timeout=TRACELENS_TOOL_TIMEOUT_SECONDS, env=tool_env
+        )
         (state / "patch.json").write_text(json.dumps(out, indent=2) + "\n")
         if add_stock:
             requested = tracelens_layer.stock(out, requested)

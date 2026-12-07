@@ -197,8 +197,11 @@ decides whether the installed framework needs a patch set, applies it when it
 does, adds its tools, and installs the TraceLens CLI for post-processing. Its
 receipt, `/opt/tracelens/receipt.json`, records the patch status and the
 capabilities the patched runtime has. The derived image is tagged locally as
-`magpie-tracelens-<framework>:<digest>` and reused on later runs. With
-`auto_patch_runtime: false`, the configured image is used unchanged.
+`magpie-tracelens-<framework>:<digest>`, or `runtime_patch_image_tag` if set,
+and reused on later runs. Before reusing an image, Magpie checks its labels
+(TraceLens commit, framework and base image) and its receipt, and rebuilds it if
+either does not match, for example an image an older Magpie left under a custom
+tag. With `auto_patch_runtime: false`, the configured image is used unchanged.
 
 Before each run, Magpie reads that receipt from the image. For a local run with
 `auto_patch_runtime: true`, Magpie runs `tracelens_patch apply` in copy mode,
@@ -212,7 +215,23 @@ runtime already has without patching, and turns on the capabilities you list in
 framework provides (`source: upstream`); TraceLens tools such as the shape
 profiler load only when you list them. A local run with nothing listed does not
 run TraceLens's tool, needs no TraceLens checkout, and adds no TraceLens flags
-or environment to the server.
+or environment to the server. On a local run, TraceLens's tool runs with the
+environment the server gets, including `benchmark.envs`, so a framework found
+through `benchmark.envs.PYTHONPATH` is detected.
+
+> **Migrating local runs:** before TraceLens chose the capabilities, a local
+> run turned on some profiling options by default. A local run now turns on
+> only what you list, so add the ones you relied on to `capabilities`:
+>
+> | Framework | Previously on by default | Add to `capabilities` |
+> | --- | --- | --- |
+> | vLLM | `--profiler-config.capture_torch_profiler`, `--profiler-config.detailed_trace_annotation` | `graph_capture_trace`, `detailed_annotations` |
+> | SGLang | `--enable-profile-cuda-graph`, `SGLANG_PROFILE_WITH_STACK`, `SGLANG_PROFILE_RECORD_SHAPES`, plus `--enable-shape-discovery-for-cuda-graph-profile` when the installed SGLang had it | `graph_capture_trace`, `with_stack`, `record_shapes`, plus `kernel_shapes` for kernel shapes |
+> | ATOM | `--mark-trace`, plus `ATOM_ENABLE_DETAILED_ANNOTATION` when the installed ATOM had it | `trace_markers`, plus `detailed_annotations` |
+>
+> Listing a capability does not patch the framework; it is turned on only if
+> the installed framework already has it. `kernel_shapes` loads TraceLens's
+> shape profiler into the server.
 
 TraceLens reports each capability as available, with how to turn it on, or
 unavailable, with why. Magpie turns on the ones listed in `capabilities`
@@ -229,10 +248,17 @@ benchmark report's `tracelens_analysis.preprocess` records what was enabled and
 the layer TraceLens asked for (`tracelens`), and the environment Magpie gave the
 server (`server_env`). Set `require_ready: true` to fail the run when a
 requested capability is unavailable; otherwise Magpie warns and continues.
+AgentX profiling checks `require_ready` too, before it starts the server. When
+AgentX `launch_overrides` set `PYTHONPATH`, the TraceLens entries go in front of
+the override, and the launch evidence records the final value
+(`prepended_env`).
 
 If no TraceLens source path is configured, Magpie keeps a clone at
 `$XDG_CACHE_HOME/magpie/TraceLens` (or `~/.cache/magpie/TraceLens`) and
 fetches `profiler.tracelens.tracelens_ref` (default `main`) into it before use.
+Each fetched commit gets its own checkout under `TraceLens-commits/<commit>`
+next to the clone, so switching refs never changes a checkout already in use.
+Without network access, Magpie reuses the commit last fetched for that ref.
 It does not scan other local directories for TraceLens. Set
 `profiler.tracelens.tracelens_repo_path` or `TRACELENS_REPO_PATH` to use a
 specific checkout instead. A checkout without `tracelens_patch/` is reported as
