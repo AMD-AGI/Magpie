@@ -23,13 +23,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
 from .config import BenchmarkConfig
-from .tracelens_layer import IMAGE_RECEIPT, SCHEMA, TOOL_DIR_NAME
+from .tracelens_layer import CONTAINER_CHECKOUT, IMAGE_RECEIPT, SCHEMA, TOOL_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
 TRACELENS_REPO_URL = "https://github.com/AMD-AGI/TraceLens.git"
 TRACELENS_GIT_TIMEOUT_SECONDS = 300
-TRACELENS_IMAGE_TOOL = "/opt/tracelens/tracelens_patch"
 _SYNCED: Dict[tuple, "TraceLensCheckout"] = {}
 
 TRACELENS_LABEL = "org.opencontainers.image.tracelens"
@@ -41,12 +40,13 @@ FROM ${{BASE_IMAGE}}
 ARG FRAMEWORK
 ARG TRACELENS_COMMIT
 ARG BASE_IMAGE_ID
-COPY . /opt/tracelens/src
-RUN TRACELENS_COMMIT="${{TRACELENS_COMMIT}}" python3 /opt/tracelens/src/{TOOL_DIR_NAME} \\
+COPY . {CONTAINER_CHECKOUT}
+RUN cd {CONTAINER_CHECKOUT} \\
+    && TRACELENS_COMMIT="${{TRACELENS_COMMIT}}" python3 -m {TOOL_DIR_NAME} \\
         apply --framework "${{FRAMEWORK}}" --mode in-place --receipt {IMAGE_RECEIPT} \\
-    && cp -r /opt/tracelens/src/{TOOL_DIR_NAME} {TRACELENS_IMAGE_TOOL} \\
-    && python3 -m pip install --no-cache-dir /opt/tracelens/src \\
-    && rm -rf /opt/tracelens/src
+    && cd / \\
+    && python3 -m pip install --no-cache-dir {CONTAINER_CHECKOUT} \\
+    && rm -rf {CONTAINER_CHECKOUT}
 LABEL {TRACELENS_LABEL}.commit=${{TRACELENS_COMMIT}} \\
       {TRACELENS_LABEL}.framework=${{FRAMEWORK}} \\
       {TRACELENS_LABEL}.base-image-id=${{BASE_IMAGE_ID}}

@@ -33,7 +33,7 @@ from .config import BenchmarkConfig
 from .inferencex import resolve_benchmark_serving, resolve_inferencex_root
 from .tracelens import ensure_tracelens_installed
 from . import tracelens_layer
-from .tracelens_layer import CONTAINER_TOOL, IMAGE_RECEIPT, IMAGE_TOOLS
+from .tracelens_layer import CONTAINER_CHECKOUT, IMAGE_RECEIPT, IMAGE_TOOLS
 from .tracelens_runtime import resolve_tracelens_checkout
 
 logger = logging.getLogger(__name__)
@@ -506,19 +506,21 @@ class TraceLensInferencePipeline:
                 **server_base_env,
                 **{name: str(value) for name, value in self.config.envs.items()},
             }
+            tool_env["PYTHONPATH"] = tracelens_layer.tool_pythonpath(
+                tool, tool_env.get("PYTHONPATH")
+            )
             python = (
                 shutil.which("python3", path=tool_env.get("PATH")) or sys.executable
             )
             if patches:
                 args = tracelens_layer.apply_command(
-                    tool,
                     framework,
                     "copy",
                     str(state / "receipt.json"),
                     str(state / "site"),
                 )
             else:
-                args = tracelens_layer.detect_command(tool, framework)
+                args = tracelens_layer.detect_command(framework)
             command = [python, *args]
         else:
             image = str(self.config.docker_image)
@@ -526,14 +528,15 @@ class TraceLensInferencePipeline:
             if patches:
                 command += ["cat", image, IMAGE_RECEIPT]
             else:
+                checkout = Path(tool).resolve().parent
                 command += [
                     "python3",
                     "-v",
-                    f"{tool}:{CONTAINER_TOOL}:ro",
+                    f"{checkout}:{CONTAINER_CHECKOUT}:ro",
+                    "-w",
+                    CONTAINER_CHECKOUT,
                     image,
-                    *tracelens_layer.detect_command(
-                        CONTAINER_TOOL, framework, IMAGE_TOOLS
-                    ),
+                    *tracelens_layer.detect_command(framework, IMAGE_TOOLS),
                 ]
             server_base_env = docker_image_env(image)
 

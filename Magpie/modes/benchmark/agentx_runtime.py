@@ -944,7 +944,7 @@ def _docker_command(
         mounts[str(Path(model_path).resolve())] = "ro"
     tool = (request.get("tracelens") or {}).get("tool")
     if tool and Path(tool).is_dir():
-        mounts[str(Path(tool).resolve())] = "ro"
+        mounts[str(Path(tool).resolve().parent)] = "ro"
     cache = request.get("hf_cache_path")
     if cache and Path(cache).is_dir():
         mounts[str(Path(cache).resolve())] = "rw"

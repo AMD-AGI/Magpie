@@ -219,6 +219,24 @@ def test_python_script_preserves_startup_options_and_import_path(tmp_path):
     assert record["argv"] == ["detect", "--framework", "vllm"]
 
 
+@pytest.mark.parametrize("flag", ["-I", "-E", "-P", "-SE"])
+def test_tool_is_found_when_the_server_hides_its_import_path(tmp_path, flag):
+    checkout = tmp_path / "TraceLens"
+    checkout.mkdir()
+    _tool(checkout)
+    _package(tmp_path / "ignored", "vllm")
+    result = _select(
+        tmp_path,
+        argv=[sys.executable, flag, "-m", "vllm.entrypoints.openai.api_server"],
+        env=_environment(tmp_path, PYTHONPATH=str(tmp_path / "ignored")),
+        tool=str(checkout / "tracelens_patch"),
+    )
+    [record] = _log(tmp_path)
+    assert record["no_site"] == ("S" in flag)
+    assert record["found"] is (flag == "-P")
+    assert result["ready"] is (flag == "-P")
+
+
 def test_missing_shebang_interpreter_never_falls_back_to_host(tmp_path):
     _tool(tmp_path)
     script = tmp_path / "serve"

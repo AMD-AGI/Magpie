@@ -1,6 +1,7 @@
 import csv
 import gzip
 import json
+import os
 import shutil
 import subprocess
 import zipfile
@@ -594,7 +595,10 @@ def test_prepare_tracelens_runtime_image_runs_tracelens_apply_for_any_framework(
     assert f"BASE_IMAGE={cfg.docker_image}" in build["cmd"]
     assert f"TRACELENS_COMMIT={result['tracelens_commit']}" in build["cmd"]
     assert build["cmd"][-1] == result["tracelens_repo_path"]
-    assert "apply --framework" in build["dockerfile"]
+    assert (
+        "python3 -m tracelens_patch \\\n        apply --framework"
+        in build["dockerfile"]
+    )
     assert (
         "--mode in-place --receipt /opt/tracelens/receipt.json" in build["dockerfile"]
     )
@@ -1069,7 +1073,9 @@ def test_tracelens_local_tool_runs_with_the_serving_environment(tmp_path):
         tmp_path / "workspace", {"tracelens_tool": str(tool)}
     )
 
-    assert (tool / "pythonpath").read_text() == "/serving/sglang"
+    assert (tool / "pythonpath").read_text() == os.pathsep.join(
+        [str(tool.resolve().parent), "/serving/sglang"]
+    )
 
 
 @pytest.mark.real_tracelens_patch
@@ -1214,12 +1220,11 @@ def test_tracelens_in_docker_without_auto_patch_detects(tmp_path, monkeypatch):
     )
 
     detect = next(cmd for cmd in seen if cmd[:2] == ["docker", "run"])
-    assert (
-        "/src/TraceLens/tracelens_patch:/opt/tracelens/tool/tracelens_patch:ro"
-        in detect
-    )
+    assert "/src/TraceLens:/opt/tracelens/src:ro" in detect
+    assert detect[detect.index("-w") + 1] == "/opt/tracelens/src"
     assert detect[detect.index("magpie-tracelens-vllm:abc") + 1 :] == [
-        "/opt/tracelens/tool/tracelens_patch",
+        "-m",
+        "tracelens_patch",
         "detect",
         "--framework",
         "vllm",

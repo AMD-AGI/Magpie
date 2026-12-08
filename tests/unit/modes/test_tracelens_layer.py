@@ -1,6 +1,7 @@
 """Magpie selects TraceLens capabilities without reading framework versions."""
 
 import json
+import os
 import sys
 
 import pytest
@@ -211,15 +212,17 @@ def test_run_tool_returns_the_output(tmp_path):
 
 
 def test_commands():
-    assert tl.detect_command("tool", "vllm") == [
-        "tool",
+    assert tl.detect_command("vllm") == [
+        "-m",
+        "tracelens_patch",
         "detect",
         "--framework",
         "vllm",
     ]
-    assert tl.detect_command("tool", "vllm", "/tools")[-2:] == ["--tools-dir", "/tools"]
-    assert tl.apply_command("tool", "sglang", "copy", "/r", "/site") == [
-        "tool",
+    assert tl.detect_command("vllm", "/tools")[-2:] == ["--tools-dir", "/tools"]
+    assert tl.apply_command("sglang", "copy", "/r", "/site") == [
+        "-m",
+        "tracelens_patch",
         "apply",
         "--framework",
         "sglang",
@@ -230,4 +233,12 @@ def test_commands():
         "--receipt",
         "/r",
     ]
-    assert "--site" not in tl.apply_command("tool", "sglang", "in-place", "/r")
+    assert "--site" not in tl.apply_command("sglang", "in-place", "/r")
+
+
+def test_tool_pythonpath_puts_the_checkout_first(tmp_path):
+    tool = tmp_path / "TraceLens" / "tracelens_patch"
+    assert tl.tool_pythonpath(tool) == str(tmp_path / "TraceLens")
+    assert tl.tool_pythonpath(tool, "/serving") == os.pathsep.join(
+        [str(tmp_path / "TraceLens"), "/serving"]
+    )

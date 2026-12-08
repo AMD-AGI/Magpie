@@ -46,10 +46,11 @@ def _resolve_executable(executable: str, env: dict[str, str], cwd: Path) -> str:
 
 def _python_prefix(
     argv: list[str], env: dict[str, str], cwd: Path
-) -> tuple[list[str], str]:
+) -> tuple[list[str], str, bool]:
     executable = _resolve_executable(argv[0], env, cwd)
     arguments = argv[1:]
     script_directory = ""
+    ignores_environment = False
     if not _PYTHON_NAME.fullmatch(Path(executable).name):
         with open(executable, "rb") as handle:
             line = handle.readline(4096)
@@ -91,15 +92,22 @@ def _python_prefix(
             prefix.extend(arguments[index : index + 2])
             index += 2
             continue
-        if re.fullmatch(r"-[bBdEHiIOPqRsSuv]+", arg) or arg.startswith(("-W", "-X")):
-            # -i would leave the tool at an interactive prompt.
-            retained = arg.replace("i", "") if not arg.startswith(("-W", "-X")) else arg
+        if arg.startswith(("-W", "-X")):
+            prefix.append(arg)
+            index += 1
+            continue
+        if re.fullmatch(r"-[bBdEHiIOPqRsSuv]+", arg):
+            # -i would leave the tool at an interactive prompt; -E, -I and -P
+            # would hide the TraceLens checkout, which reaches the tool through
+            # PYTHONPATH. -I also implies -s, which is kept.
+            ignores_environment |= "E" in arg or "I" in arg
+            retained = re.sub("[iEP]", "", arg.replace("I", "s"))
             if retained != "-":
                 prefix.append(retained)
             index += 1
             continue
         raise ValueError(f"Unsupported server Python option {arg!r}: {executable}")
-    return prefix, script_directory
+    return prefix, script_directory, ignores_environment
 
 
 def tracelens_capabilities(
@@ -128,16 +136,19 @@ def tracelens_capabilities(
         )
     location = Path(cwd).absolute()
     try:
-        prefix, script_directory = _python_prefix(argv, env, location)
+        prefix, script_directory, ignores_environment = _python_prefix(
+            argv, env, location
+        )
     except (OSError, ValueError) as exc:
         raise RuntimeError(
             f"Cannot select the TraceLens interpreter for {argv[0]!r}: {exc}"
         ) from exc
+    server_path = "" if ignores_environment else env.get("PYTHONPATH", "")
     tool_env = dict(env)
-    if script_directory:
-        tool_env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (script_directory, env.get("PYTHONPATH", "")) if part
-        )
+    tool_env["PYTHONPATH"] = tracelens_layer.tool_pythonpath(
+        tool,
+        os.pathsep.join(part for part in (script_directory, server_path) if part),
+    )
     receipt = tracelens.get("receipt")
     capabilities = tracelens.get("capabilities", tracelens_layer.DEFAULT_CAPABILITIES)
     try:
@@ -151,11 +162,11 @@ def tracelens_capabilities(
         else:
             if tracelens.get("prepare"):
                 args = tracelens_layer.apply_command(
-                    tool, framework, "copy", receipt, tracelens.get("site")
+                    framework, "copy", receipt, tracelens.get("site")
                 )
             else:
                 args = tracelens_layer.detect_command(
-                    tool, framework, tracelens.get("tools_dir")
+                    framework, tracelens.get("tools_dir")
                 )
             out = tracelens_layer.run_tool(
                 [*prefix, *args], timeout=timeout, env=tool_env, cwd=location

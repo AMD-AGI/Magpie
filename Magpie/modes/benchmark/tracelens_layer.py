@@ -20,7 +20,7 @@ SCHEMA = 1
 TOOL_DIR_NAME = "tracelens_patch"
 IMAGE_RECEIPT = "/opt/tracelens/receipt.json"
 IMAGE_TOOLS = "/opt/tracelens/tools"
-CONTAINER_TOOL = f"/opt/tracelens/tool/{TOOL_DIR_NAME}"
+CONTAINER_CHECKOUT = "/opt/tracelens/src"
 DEFAULT_CAPABILITIES = (
     "detailed_annotations",
     "graph_capture_trace",
@@ -53,7 +53,8 @@ def run_tool(
     cwd: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run a ``tracelens_patch`` command and return its JSON output."""
-    label = " ".join(command[:6])
+    end = command.index("--framework") + 2 if "--framework" in command else 6
+    label = " ".join(command[:end])
     try:
         proc = subprocess.run(
             command,
@@ -84,19 +85,23 @@ def run_tool(
     return out
 
 
+def tool_pythonpath(tool: str | Path, pythonpath: str | None = None) -> str:
+    """``PYTHONPATH`` that lets ``python3 -m tracelens_patch`` import ``tool``."""
+    checkout = str(Path(tool).resolve().parent)
+    return os.pathsep.join(part for part in (checkout, pythonpath) if part)
+
+
 def apply_command(
-    tool: str, framework: str, mode: str, receipt: str, site: str | None = None
+    framework: str, mode: str, receipt: str, site: str | None = None
 ) -> list[str]:
-    command = [tool, "apply", "--framework", framework, "--mode", mode]
+    command = ["-m", TOOL_DIR_NAME, "apply", "--framework", framework, "--mode", mode]
     if site:
         command += ["--site", site]
     return command + ["--receipt", receipt]
 
 
-def detect_command(
-    tool: str, framework: str, tools_dir: str | None = None
-) -> list[str]:
-    command = [tool, "detect", "--framework", framework]
+def detect_command(framework: str, tools_dir: str | None = None) -> list[str]:
+    command = ["-m", TOOL_DIR_NAME, "detect", "--framework", framework]
     return command + ["--tools-dir", tools_dir] if tools_dir else command
 
 
