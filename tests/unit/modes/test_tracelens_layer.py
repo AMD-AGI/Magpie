@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -234,6 +235,73 @@ def test_commands():
         "/r",
     ]
     assert "--site" not in tl.apply_command("sglang", "in-place", "/r")
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TRACELENS_REPO_PATH"),
+    reason="needs a TraceLens checkout in TRACELENS_REPO_PATH",
+)
+def test_stock_rules_match_tracelens_manifests():
+    manifests = Path(os.environ["TRACELENS_REPO_PATH"], "tracelens_patch", "manifests")
+    for framework, rules in tl.STOCK_RULES.items():
+        manifest = json.loads((manifests / f"{framework}.json").read_text())
+        for name, options in rules.items():
+            expected = [
+                option
+                for option in manifest["capabilities"][name]
+                if not any("tool" in need for need in option.get("requires", []))
+            ]
+            assert options == expected, (framework, name)
+
+
+def test_stock_command_runs_with_only_the_standard_library(tmp_path):
+    package = tmp_path / "vllm"
+    (package / "config").mkdir(parents=True)
+    (package / "__init__.py").write_text("raise RuntimeError('imported')\n")
+    (package / "config" / "profiler.py").write_text(
+        "class ProfilerConfig:\n    torch_profiler_record_shapes: bool = False\n"
+    )
+    out = tl.run_tool(
+        [sys.executable, "-S", *tl.stock_command("vllm")],
+        timeout=30,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    )
+    assert out["kind"] == "magpie.stock"
+    assert out["available"] == {
+        "record_shapes": {
+            "source": "upstream",
+            "profiler_config": {"torch_profiler_record_shapes": True},
+        }
+    }
+    assert set(out["unavailable"]) == {
+        "detailed_annotations",
+        "graph_capture_trace",
+        "with_stack",
+    }
+
+
+def test_stock_command_looks_past_a_source_checkout_in_the_working_directory(
+    tmp_path,
+):
+    (tmp_path / "work" / "vllm" / "vllm").mkdir(parents=True)
+    site = tmp_path / "site"
+    (site / "vllm" / "config").mkdir(parents=True)
+    (site / "vllm" / "__init__.py").write_text("")
+    (site / "vllm" / "config" / "profiler.py").write_text(
+        "class ProfilerConfig:\n    torch_profiler_with_stack: bool = True\n"
+    )
+    out = tl.run_tool(
+        [sys.executable, *tl.stock_command("vllm")],
+        timeout=30,
+        env={**os.environ, "PYTHONPATH": str(site)},
+        cwd=tmp_path / "work",
+    )
+    assert list(out["available"]) == ["with_stack"]
+
+
+def test_stock_command_rejects_an_unknown_framework():
+    with pytest.raises(ValueError, match="no stock profiling options"):
+        tl.stock_command("xdit")
 
 
 def test_tool_pythonpath_puts_the_checkout_first(tmp_path):

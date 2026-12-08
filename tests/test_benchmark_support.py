@@ -29,7 +29,13 @@ from Magpie.modes.benchmark.tracelens_inference import (
     resolve_tl_extension,
     trace_arch_platform_from_runner,
 )
-from Magpie.modes.benchmark import agentx_runtime, tracelens_layer, tracelens_runtime
+from Magpie.modes.benchmark import (
+    agentx_runtime,
+    tracelens_inference,
+    tracelens_layer,
+    tracelens_runtime,
+)
+from Magpie.modes.benchmark.tracelens_layer import TraceLensToolError
 from Magpie.modes.benchmark.tracelens_runtime import (
     TRACELENS_RUNTIME_DOCKERFILE,
     derive_tracelens_extension_image_tag,
@@ -500,7 +506,12 @@ def _tracelens_checkout(tmp_path):
 class FakeDocker:
     """Images that exist locally, plus every docker build Magpie runs."""
 
-    RECEIPT = {"kind": "tracelens_patch.receipt", "schema": tracelens_layer.SCHEMA}
+    RECEIPT = {
+        "kind": "tracelens_patch.receipt",
+        "schema": tracelens_layer.SCHEMA,
+        "available": {},
+        "unavailable": {},
+    }
 
     def __init__(self, monkeypatch, images=()):
         self.images = set(images)
@@ -639,18 +650,27 @@ def test_prepare_tracelens_runtime_image_honors_custom_tag_and_force(
     assert len(docker.builds) == 1
 
 
-@pytest.mark.parametrize("problem", ["old-labels", "no-receipt"])
+_RECEIPT_PROBLEMS = {
+    "no-receipt": None,
+    "no-capabilities": {"kind": "tracelens_patch.receipt", "schema": 1},
+    "malformed-capability": {**FakeDocker.RECEIPT, "available": {"with_stack": 1}},
+}
+
+
+@pytest.mark.parametrize("problem", ["old-labels", *_RECEIPT_PROBLEMS])
 def test_prepare_tracelens_runtime_image_rebuilds_a_stale_custom_tag(
     tmp_path, monkeypatch, problem
 ):
     tag = "example/custom-tracelens:latest"
     cfg = _runtime_config(tmp_path, runtime_patch_image_tag=tag)
     docker = FakeDocker(monkeypatch, images={tag})
-    if problem == "no-receipt":
+    if problem in _RECEIPT_PROBLEMS:
         commit = resolve_tracelens_checkout(str(tmp_path / "TraceLens")).commit
         docker.labels[tag] = tracelens_runtime._runtime_labels(
             "sglang", "sha256:base", commit
         )
+        if _RECEIPT_PROBLEMS[problem] is not None:
+            docker.receipts[tag] = _RECEIPT_PROBLEMS[problem]
     else:
         docker.labels[tag] = {f"{tracelens_runtime.TRACELENS_LABEL}.commit": "old"}
         docker.receipts[tag] = FakeDocker.RECEIPT
@@ -660,7 +680,7 @@ def test_prepare_tracelens_runtime_image_rebuilds_a_stale_custom_tag(
     assert result["built"] is True
     assert result["image"] == tag
     [stale] = result["stale_images"]
-    assert ("receipt" in stale) is (problem == "no-receipt")
+    assert ("receipt" in stale) is (problem != "old-labels")
     assert docker.receipts[tag] == FakeDocker.RECEIPT
 
 
@@ -1078,13 +1098,107 @@ def test_tracelens_local_tool_runs_with_the_serving_environment(tmp_path):
     )
 
 
+def _fake_sglang(root, graph=True):
+    """SGLang source the stock check can read; importing it would fail."""
+    srt = root / "sglang" / "srt"
+    (srt / "managers").mkdir(parents=True)
+    (root / "sglang" / "__init__.py").write_text("raise RuntimeError('imported')\n")
+    (srt / "managers" / "io_struct.py").write_text(
+        "class ProfileReqInput:\n"
+        "    detailed_annotations: bool = False\n"
+        "    with_stack: bool = False\n"
+    )
+    if graph:
+        (srt / "server_args.py").write_text(
+            "class ServerArgs:\n    enable_profile_cuda_graph: bool = False\n"
+        )
+        (srt / "environ.py").write_text("SGLANG_GRAPH_BATCH_CAPTURE = 'x'\n")
+    return root
+
+
+def _no_checkout(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("a local run without opt-in must not need TraceLens")
+
+    monkeypatch.setattr(tracelens_inference, "resolve_tracelens_checkout", fail)
+
+
 @pytest.mark.real_tracelens_patch
 @pytest.mark.parametrize("tracelens", [{}, {"auto_patch_runtime": False}])
-def test_tracelens_local_run_is_left_alone_without_opt_in(tmp_path, tracelens):
+@pytest.mark.parametrize("name", ["PYTHONPATH", "pythonpath"])
+def test_tracelens_local_run_without_opt_in_turns_on_stock_options(
+    tmp_path, monkeypatch, tracelens, name
+):
+    _no_checkout(monkeypatch)
     cfg = _local_sglang_config(tmp_path, **tracelens)
-    pipeline = TraceLensInferencePipeline(cfg)
+    cfg.envs[name] = str(_fake_sglang(tmp_path / "serving"))
+    workspace = tmp_path / "workspace"
 
-    result, base_env = pipeline._tracelens_capabilities(
+    result, base_env = TraceLensInferencePipeline(cfg)._tracelens_capabilities(
+        workspace, {"tracelens_tool": str(tmp_path / "missing")}
+    )
+
+    assert result["enabled"] == [
+        "detailed_annotations",
+        "graph_capture_trace",
+        "record_shapes",
+        "with_stack",
+    ]
+    assert result["ready"] is True
+    assert "without TraceLens" in result["summary"]
+    layer = result["layer"]
+    assert layer["args"] == ["--enable-profile-cuda-graph"]
+    assert layer["env"] == {
+        "SGLANG_GRAPH_BATCH_CAPTURE": "True",
+        "SGLANG_PROFILE_RECORD_SHAPES": "True",
+        "SGLANG_PROFILE_WITH_STACK": "True",
+    }
+    assert layer["profile_request"] == {
+        "detailed_annotations": True,
+        "with_stack": True,
+    }
+    assert base_env == dict(os.environ)
+    assert json.loads((workspace / "tracelens" / "stock.json").read_text())["kind"] == (
+        "magpie.stock"
+    )
+
+
+@pytest.mark.real_tracelens_patch
+def test_tracelens_stock_check_reports_what_the_framework_lacks(tmp_path, monkeypatch):
+    _no_checkout(monkeypatch)
+    cfg = _local_sglang_config(tmp_path)
+    cfg.envs["PYTHONPATH"] = str(_fake_sglang(tmp_path / "serving", graph=False))
+
+    result, _ = TraceLensInferencePipeline(cfg)._tracelens_capabilities(
+        tmp_path / "workspace", None
+    )
+
+    assert "graph_capture_trace" not in result["enabled"]
+    assert result["ready"] is False
+    assert list(result["unavailable"]) == ["graph_capture_trace"]
+    assert result["layer"]["args"] == []
+
+
+@pytest.mark.real_tracelens_patch
+def test_tracelens_stock_check_fails_when_the_framework_is_missing(
+    tmp_path, monkeypatch
+):
+    _no_checkout(monkeypatch)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    cfg = _local_sglang_config(tmp_path)
+    cfg.envs["PYTHONPATH"] = str(tmp_path / "empty")
+
+    with pytest.raises(TraceLensToolError, match="sglang is not importable"):
+        TraceLensInferencePipeline(cfg)._tracelens_capabilities(
+            tmp_path / "workspace", None
+        )
+
+
+@pytest.mark.real_tracelens_patch
+def test_tracelens_local_run_with_no_capabilities_is_left_alone(tmp_path):
+    cfg = _local_sglang_config(tmp_path, capabilities=[])
+
+    result, base_env = TraceLensInferencePipeline(cfg)._tracelens_capabilities(
         tmp_path / "workspace", {"tracelens_tool": str(tmp_path / "missing")}
     )
 
@@ -1095,8 +1209,39 @@ def test_tracelens_local_run_is_left_alone_without_opt_in(tmp_path, tracelens):
 
 
 @pytest.mark.real_tracelens_patch
-def test_tracelens_local_prepare_adds_nothing_without_opt_in(tmp_path):
+def test_tracelens_local_prepare_turns_on_stock_options_for_the_server(
+    tmp_path, monkeypatch
+):
+    _no_checkout(monkeypatch)
     cfg = _local_sglang_config(tmp_path)
+    cfg.envs["PYTHONPATH"] = str(_fake_sglang(tmp_path / "serving"))
+    inferencex = tmp_path / "InferenceX"
+    (inferencex / "benchmarks").mkdir(parents=True)
+    (inferencex / "benchmarks" / "benchmark_lib.sh").write_text(
+        'num_prompts="$max_concurrency"\n'
+    )
+    (inferencex / "utils" / "bench_serving").mkdir(parents=True)
+    serving = inferencex / "utils" / "bench_serving" / "benchmark_serving.py"
+    serving.write_text(
+        'extra_body={"num_steps": 1, "merge_profiles": True, '
+        '"profile_by_stage": True},\n'
+    )
+    cfg.inferencex_path = str(inferencex)
+
+    result = TraceLensInferencePipeline(cfg).prepare(tmp_path / "workspace")
+
+    assert result["server_env"] == {
+        "SGLANG_GRAPH_BATCH_CAPTURE": "True",
+        "SGLANG_PROFILE_RECORD_SHAPES": "True",
+        "SGLANG_PROFILE_WITH_STACK": "True",
+    }
+    assert cfg.envs["EXTRA_SGLANG_ARGS"] == "--tp 8 --enable-profile-cuda-graph"
+    assert '"detailed_annotations": true' in serving.read_text().lower()
+
+
+@pytest.mark.real_tracelens_patch
+def test_tracelens_local_prepare_adds_nothing_with_no_capabilities(tmp_path):
+    cfg = _local_sglang_config(tmp_path, capabilities=[])
     inferencex = tmp_path / "InferenceX"
     (inferencex / "benchmarks").mkdir(parents=True)
     (inferencex / "benchmarks" / "benchmark_lib.sh").write_text(
@@ -1474,15 +1619,40 @@ def _agentx_tracelens(tmp_path, run_mode, **tracelens):
         tracelens_repo_path=str(_tracelens_checkout(tmp_path)),
         **tracelens,
     )
-    config = type("Config", (), {"run_mode": run_mode})()
+    config = type("Config", (), {"run_mode": run_mode, "framework": "sglang"})()
     config.profiler = type("Profiler", (), {"tracelens": tl})()
     return agentx_runtime._tracelens_request(config, tmp_path / "ws")
 
 
-def test_agentx_local_detects_detailed_annotations_only_by_default(tmp_path):
-    request = _agentx_tracelens(tmp_path, "local")
+def test_agentx_local_without_opt_in_needs_no_checkout(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("a local run without opt-in must not need TraceLens")
 
-    assert request["capabilities"] == ["detailed_annotations"]
+    monkeypatch.setattr(tracelens_runtime, "resolve_tracelens_checkout", fail)
+    config = type("Config", (), {"run_mode": "local", "framework": "vllm"})()
+    config.profiler = type(
+        "Profiler", (), {"tracelens": TraceLensConfig(require_ready=True)}
+    )()
+
+    request = agentx_runtime._tracelens_request(config, tmp_path / "ws")
+
+    assert request == {
+        "builtin": True,
+        "capabilities": [
+            "detailed_annotations",
+            "graph_capture_trace",
+            "record_shapes",
+            "with_stack",
+        ],
+        "require_ready": True,
+    }
+
+
+def test_agentx_local_with_capabilities_detects_with_tracelens(tmp_path):
+    request = _agentx_tracelens(tmp_path, "local", capabilities=["with_stack"])
+
+    assert request["capabilities"] == ["with_stack", "detailed_annotations"]
+    assert "builtin" not in request and request["tool"]
     assert not {"prepare", "receipt", "site"} & set(request)
     assert request["require_ready"] is False
 
@@ -1513,7 +1683,9 @@ def test_agentx_docker_without_auto_patch_adds_stock_capabilities(tmp_path):
 
     assert request["capabilities"] == ["detailed_annotations"]
     assert request["stock"] is True
-    assert "stock" not in _agentx_tracelens(tmp_path / "local", "local")
+    assert "stock" not in _agentx_tracelens(
+        tmp_path / "local", "local", capabilities=["with_stack"]
+    )
 
 
 def test_agentx_docker_reads_the_image_receipt(tmp_path):

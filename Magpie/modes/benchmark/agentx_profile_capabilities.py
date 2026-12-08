@@ -129,8 +129,11 @@ def tracelens_capabilities(
         raise ValueError("AgentX TraceLens launch requires the resolved server argv")
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("AgentX TraceLens launch timeout must be positive and finite")
+    builtin = bool((tracelens or {}).get("builtin"))
     tool = (tracelens or {}).get("tool")
-    if not isinstance(tool, str) or not Path(tool, "__main__.py").is_file():
+    if not builtin and (
+        not isinstance(tool, str) or not Path(tool, "__main__.py").is_file()
+    ):
         raise RuntimeError(
             f"AgentX detailed annotations need TraceLens's tracelens_patch; not found: {tool!r}"
         )
@@ -144,15 +147,28 @@ def tracelens_capabilities(
             f"Cannot select the TraceLens interpreter for {argv[0]!r}: {exc}"
         ) from exc
     server_path = "" if ignores_environment else env.get("PYTHONPATH", "")
-    tool_env = dict(env)
-    tool_env["PYTHONPATH"] = tracelens_layer.tool_pythonpath(
-        tool,
-        os.pathsep.join(part for part in (script_directory, server_path) if part),
+    pythonpath = os.pathsep.join(
+        part for part in (script_directory, server_path) if part
     )
+    if not builtin:
+        pythonpath = tracelens_layer.tool_pythonpath(tool, pythonpath)
+    tool_env = dict(env)
+    if pythonpath:
+        tool_env["PYTHONPATH"] = pythonpath
+    else:
+        tool_env.pop("PYTHONPATH", None)
     receipt = tracelens.get("receipt")
     capabilities = tracelens.get("capabilities", tracelens_layer.DEFAULT_CAPABILITIES)
     try:
-        if receipt and Path(receipt).is_file() and not tracelens.get("prepare"):
+        if builtin:
+            out = tracelens_layer.run_tool(
+                [*prefix, *tracelens_layer.stock_command(framework)],
+                timeout=timeout,
+                env=tool_env,
+                cwd=location,
+                label=f"{shlex.join(prefix)} <Magpie stock profiling check> {framework}",
+            )
+        elif receipt and Path(receipt).is_file() and not tracelens.get("prepare"):
             try:
                 out = json.loads(Path(receipt).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
@@ -175,6 +191,7 @@ def tracelens_capabilities(
             capabilities = tracelens_layer.stock(out, capabilities)
         return tracelens_layer.select(out, capabilities)
     except tracelens_layer.TraceLensToolError as exc:
+        step = "stock profiling check" if builtin else "TraceLens"
         raise RuntimeError(
-            f"AgentX {framework} TraceLens failed using {shlex.join(prefix)}: {exc}"
+            f"AgentX {framework} {step} failed using {shlex.join(prefix)}: {exc}"
         ) from exc

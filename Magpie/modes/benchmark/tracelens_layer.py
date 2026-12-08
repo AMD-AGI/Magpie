@@ -29,7 +29,240 @@ DEFAULT_CAPABILITIES = (
     "kernel_shapes",
     "trace_markers",
 )
-_OUTPUT_KINDS = ("tracelens_patch.receipt", "tracelens_patch.detect")
+_OUTPUT_KINDS = ("tracelens_patch.receipt", "tracelens_patch.detect", "magpie.stock")
+
+_VLLM_CONFIG = ["vllm/config/profiler.py", "vllm/config/__init__.py", "vllm/config.py"]
+_SGLANG_REQUEST = ["sglang/srt/managers/io_struct.py"]
+_SGLANG_SERVER_ARGS = ["sglang/srt/server_args.py", "sglang/srt/arg_groups/fields/*.py"]
+# The options in TraceLens's manifests that an unpatched framework can have.
+# Each capability lists its options in order; the first whose requirements
+# all hold is used.
+STOCK_RULES: dict[str, dict[str, list[dict[str, Any]]]] = {
+    "vllm": {
+        "detailed_annotations": [
+            {
+                "requires": [
+                    {"files": _VLLM_CONFIG, "field": "detailed_trace_annotation"}
+                ],
+                "enable": {"profiler_config": {"detailed_trace_annotation": True}},
+            }
+        ],
+        "graph_capture_trace": [
+            {
+                "requires": [
+                    {"files": _VLLM_CONFIG, "field": "capture_torch_profiler"},
+                    {
+                        "files": ["vllm/profiler/graph_capture.py"],
+                        "contains": "capture_torch_profiler",
+                    },
+                ],
+                "enable": {"profiler_config": {"capture_torch_profiler": True}},
+            },
+            {
+                "requires": [
+                    {"files": _VLLM_CONFIG, "field": "capture_torch_profiler"},
+                    {
+                        "files": ["vllm/v1/worker/gpu_model_runner.py"],
+                        "contains": "capture_torch_profiler",
+                    },
+                ],
+                "enable": {"profiler_config": {"capture_torch_profiler": True}},
+            },
+            {
+                "requires": [
+                    {"files": _VLLM_CONFIG, "field": "capture_torch_profiler_dir"},
+                    {
+                        "files": ["vllm/v1/worker/*.py", "vllm/v1/worker/gpu/*.py"],
+                        "contains": "capture_torch_profiler_dir",
+                    },
+                ],
+                "enable": {
+                    "profiler_config_dirs": {
+                        "capture_torch_profiler_dir": "capture_traces"
+                    }
+                },
+            },
+        ],
+        "record_shapes": [
+            {
+                "requires": [
+                    {"files": _VLLM_CONFIG, "field": "torch_profiler_record_shapes"}
+                ],
+                "enable": {"profiler_config": {"torch_profiler_record_shapes": True}},
+            }
+        ],
+        "with_stack": [
+            {
+                "requires": [
+                    {"files": _VLLM_CONFIG, "field": "torch_profiler_with_stack"}
+                ],
+                "enable": {"profiler_config": {"torch_profiler_with_stack": True}},
+            }
+        ],
+    },
+    "sglang": {
+        "detailed_annotations": [
+            {
+                "requires": [
+                    {"files": _SGLANG_REQUEST, "field": "detailed_annotations"}
+                ],
+                "enable": {"profile_request": {"detailed_annotations": True}},
+            },
+            {
+                "requires": [
+                    {"files": _SGLANG_REQUEST, "field": "roofline_annotations"}
+                ],
+                "enable": {"profile_request": {"roofline_annotations": True}},
+            },
+        ],
+        "graph_capture_trace": [
+            {
+                "requires": [
+                    {
+                        "files": _SGLANG_SERVER_ARGS,
+                        "field": "enable_profile_cuda_graph",
+                    },
+                    {
+                        "files": [
+                            "sglang/srt/environ.py",
+                            "sglang/srt/model_executor/*cuda_graph_runner.py",
+                            "sglang/srt/model_executor/runner/*cuda_graph_runner.py",
+                        ],
+                        "contains": "SGLANG_GRAPH_BATCH_CAPTURE",
+                    },
+                ],
+                "enable": {
+                    "server_args": ["--enable-profile-cuda-graph"],
+                    "env": {"SGLANG_GRAPH_BATCH_CAPTURE": "True"},
+                },
+            },
+            {
+                "requires": [
+                    {"files": _SGLANG_SERVER_ARGS, "field": "enable_profile_cuda_graph"}
+                ],
+                "enable": {"server_args": ["--enable-profile-cuda-graph"]},
+            },
+        ],
+        "record_shapes": [
+            {
+                "requires": [{"files": _SGLANG_REQUEST, "field": "record_shapes"}],
+                "enable": {
+                    "env": {"SGLANG_PROFILE_RECORD_SHAPES": "True"},
+                    "profile_request": {"record_shapes": True},
+                },
+            },
+            {"enable": {"env": {"SGLANG_PROFILE_RECORD_SHAPES": "True"}}},
+        ],
+        "with_stack": [
+            {
+                "requires": [{"files": _SGLANG_REQUEST, "field": "with_stack"}],
+                "enable": {
+                    "env": {"SGLANG_PROFILE_WITH_STACK": "True"},
+                    "profile_request": {"with_stack": True},
+                },
+            },
+            {"enable": {"env": {"SGLANG_PROFILE_WITH_STACK": "True"}}},
+        ],
+    },
+    "atom": {
+        "detailed_annotations": [
+            {
+                "requires": [
+                    {
+                        "files": ["atom/utils/envs.py"],
+                        "contains": "ATOM_ENABLE_DETAILED_ANNOTATION",
+                    }
+                ],
+                "enable": {"env": {"ATOM_ENABLE_DETAILED_ANNOTATION": "1"}},
+            }
+        ],
+        "record_shapes": [
+            {
+                "requires": [
+                    {
+                        "files": ["atom/utils/envs.py"],
+                        "contains": "ATOM_PROFILER_RECORD_SHAPES",
+                    }
+                ],
+                "enable": {"env": {"ATOM_PROFILER_RECORD_SHAPES": "1"}},
+            }
+        ],
+        "trace_markers": [
+            {
+                "enable": {
+                    "server_args": ["--mark-trace"],
+                    "env": {"ATOM_PROFILER_MORE": "1"},
+                }
+            }
+        ],
+    },
+}
+
+# Runs with the server's interpreter and only reads the framework's source, so
+# it never imports the framework.
+_STOCK_CHECK = r"""
+import importlib.util, json, os, re, sys
+from importlib import metadata
+from pathlib import Path
+
+framework, rules = sys.argv[1], json.loads(sys.argv[2])
+
+def find():
+    try:
+        return importlib.util.find_spec(framework)
+    except (ImportError, ValueError):
+        return None
+
+spec = find()
+if spec is not None and spec.origin is None:
+    # A namespace package: a directory without __init__.py, such as the
+    # framework's source checkout in the working directory.
+    sys.path[:] = [entry for entry in sys.path if entry not in ("", os.getcwd())]
+    importlib.invalidate_caches()
+    spec = find()
+if spec is None or spec.origin is None:
+    print(json.dumps({"schema": 1,
+                      "error": f"{framework} is not importable by {sys.executable}"}))
+    sys.exit(4)
+locations = list(spec.submodule_search_locations or [])
+root = Path(locations[0]).parent if locations else Path(spec.origin).parent
+
+def holds(requirement):
+    for pattern in requirement["files"]:
+        for path in sorted(root.glob(pattern)):
+            if not path.is_file():
+                continue
+            text = path.read_text(errors="ignore")
+            if "field" in requirement:
+                field = re.escape(requirement["field"])
+                if re.search(rf"^\s+{field}\s*:", text, re.MULTILINE):
+                    return True
+            elif requirement["contains"] in text:
+                return True
+    return False
+
+available, unavailable = {}, {}
+for name, options in rules.items():
+    for option in options:
+        if all(holds(requirement) for requirement in option.get("requires", [])):
+            available[name] = {"source": "upstream", **option["enable"]}
+            break
+    else:
+        unavailable[name] = f"the installed {framework} does not support it"
+try:
+    version = metadata.version(framework)
+except metadata.PackageNotFoundError:
+    version = "unknown"
+print(json.dumps({
+    "schema": 1,
+    "kind": "magpie.stock",
+    "summary": f"{framework} {version}: stock profiling options, without TraceLens",
+    "framework": {"framework": framework, "version": version},
+    "patch": {"status": "not_applied"},
+    "available": available,
+    "unavailable": unavailable,
+}))
+"""
 
 _LAYER_KEYS = {
     "args": list,
@@ -51,10 +284,12 @@ def run_tool(
     timeout: float,
     env: dict[str, str] | None = None,
     cwd: str | Path | None = None,
+    label: str | None = None,
 ) -> dict[str, Any]:
     """Run a ``tracelens_patch`` command and return its JSON output."""
-    end = command.index("--framework") + 2 if "--framework" in command else 6
-    label = " ".join(command[:end])
+    if label is None:
+        end = command.index("--framework") + 2 if "--framework" in command else 6
+        label = " ".join(command[:end])
     try:
         proc = subprocess.run(
             command,
@@ -103,6 +338,17 @@ def apply_command(
 def detect_command(framework: str, tools_dir: str | None = None) -> list[str]:
     command = ["-m", TOOL_DIR_NAME, "detect", "--framework", framework]
     return command + ["--tools-dir", tools_dir] if tools_dir else command
+
+
+def stock_capabilities(framework: str) -> list[str]:
+    return list(STOCK_RULES.get(framework, {}))
+
+
+def stock_command(framework: str) -> list[str]:
+    """Arguments for the server's Python that report ``framework``'s stock options."""
+    if framework not in STOCK_RULES:
+        raise ValueError(f"Magpie has no stock profiling options for {framework}")
+    return ["-c", _STOCK_CHECK, framework, json.dumps(STOCK_RULES[framework])]
 
 
 def _strings(value: Any) -> bool:

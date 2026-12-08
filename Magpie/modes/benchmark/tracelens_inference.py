@@ -481,10 +481,12 @@ class TraceLensInferencePipeline:
         patches = self.tl_config.patches(run_mode)
         requested = self.tl_config.requested_capabilities(run_mode)
         add_stock = self.tl_config.adds_stock_capabilities(run_mode)
+        if self.tl_config.builtin_stock(run_mode):
+            return self._stock_capabilities(workspace)
         if not requested and not add_stock:
             summary = (
                 "TraceLens left the framework as installed: auto_patch_runtime is "
-                "off and no capabilities are listed"
+                "off and capabilities is empty"
             )
             logger.info(summary)
             nothing = {"ready": True, "summary": summary, "layer": {}}
@@ -501,16 +503,9 @@ class TraceLensInferencePipeline:
 
         tool_env = None
         if self.config.is_local:
-            server_base_env = dict(os.environ)
-            tool_env = {
-                **server_base_env,
-                **{name: str(value) for name, value in self.config.envs.items()},
-            }
+            server_base_env, tool_env, python = self._local_tool_env()
             tool_env["PYTHONPATH"] = tracelens_layer.tool_pythonpath(
                 tool, tool_env.get("PYTHONPATH")
-            )
-            python = (
-                shutil.which("python3", path=tool_env.get("PATH")) or sys.executable
             )
             if patches:
                 args = tracelens_layer.apply_command(
@@ -546,6 +541,48 @@ class TraceLensInferencePipeline:
         (state / "patch.json").write_text(json.dumps(out, indent=2) + "\n")
         if add_stock:
             requested = tracelens_layer.stock(out, requested)
+        return self._select(out, requested), server_base_env
+
+    def _local_tool_env(self) -> Tuple[Dict[str, str], Dict[str, str], str]:
+        """The server's inherited env, the env it runs with, and its ``python3``."""
+        server_base_env = dict(os.environ)
+        tool_env = {
+            **server_base_env,
+            **{
+                name: str(value)
+                for name, value in self.config.get_env_vars().items()
+                if value is not None
+            },
+        }
+        python = shutil.which("python3", path=tool_env.get("PATH")) or sys.executable
+        return server_base_env, tool_env, python
+
+    def _stock_capabilities(
+        self, workspace: Path
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Turn on the installed framework's own profiling options, without TraceLens."""
+        framework = self.config.framework
+        if not tracelens_layer.stock_capabilities(framework):
+            summary = f"Magpie knows no stock profiling options for {framework}"
+            logger.info(summary)
+            nothing = {"ready": True, "summary": summary, "layer": {}}
+            return tracelens_layer.validate_result(nothing), {}
+        server_base_env, tool_env, python = self._local_tool_env()
+        out = tracelens_layer.run_tool(
+            [python, *tracelens_layer.stock_command(framework)],
+            timeout=TRACELENS_TOOL_TIMEOUT_SECONDS,
+            env=tool_env,
+            label=f"{python} <Magpie stock profiling check> {framework}",
+        )
+        state = workspace / "tracelens"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "stock.json").write_text(json.dumps(out, indent=2) + "\n")
+        return (
+            self._select(out, tracelens_layer.stock_capabilities(framework)),
+            server_base_env,
+        )
+
+    def _select(self, out: Dict[str, Any], requested: List[str]) -> Dict[str, Any]:
         tracelens = tracelens_layer.select(out, requested)
         logger.info("TraceLens: %s", tracelens["summary"])
         logger.info(
@@ -555,7 +592,7 @@ class TraceLensInferencePipeline:
             logger.warning("TraceLens capability unavailable: %s", item)
         if self.tl_config.require_ready:
             tracelens_layer.require_ready(tracelens, "TraceLens inference analysis")
-        return tracelens, server_base_env
+        return tracelens
 
     def _apply_layer(
         self,

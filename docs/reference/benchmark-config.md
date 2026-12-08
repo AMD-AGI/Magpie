@@ -93,9 +93,8 @@ benchmark:
       tracelens_ref: main           # Branch, tag, or commit for the cached clone
       capabilities:                 # TraceLens capabilities to turn on if available
                                     # (default: these when patching; otherwise
-                                    # the stock ones for Docker, none for local;
-                                    # see "Migrating local runs" in
-                                    # profiling-options.md)
+                                    # the stock ones, which a local run finds
+                                    # without TraceLens; see profiling-options.md)
         - detailed_annotations
         - graph_capture_trace
         - record_shapes

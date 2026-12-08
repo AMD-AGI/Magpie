@@ -1037,10 +1037,17 @@ def _execute_docker(request, *, image: str, runner_type: str) -> dict[str, Any]:
 
 def _tracelens_request(config, workspace: Path) -> dict[str, Any]:
     """Where the worker finds TraceLens's tool, receipt and patched copy."""
+    from . import tracelens_layer
     from .tracelens_layer import IMAGE_RECEIPT, IMAGE_TOOLS
     from .tracelens_runtime import resolve_tracelens_checkout
 
     tl_config = config.profiler.tracelens
+    if tl_config.builtin_stock(config.run_mode):
+        return {
+            "builtin": True,
+            "capabilities": tracelens_layer.stock_capabilities(config.framework),
+            "require_ready": tl_config.require_ready,
+        }
     checkout = resolve_tracelens_checkout(
         tl_config.tracelens_repo_path, tl_config.tracelens_ref
     )

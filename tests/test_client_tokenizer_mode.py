@@ -33,7 +33,10 @@ setsid() {
     local assigns=()
     if [[ "$1" == env ]]; then
         shift
-        while [[ "$1" == *=* ]]; do assigns+=("$1"); shift; done
+        while [[ "$1" == -u || "$1" == *=* ]]; do
+            if [[ "$1" == -u ]]; then assigns+=("$1" "$2"); shift 2
+            else assigns+=("$1"); shift; fi
+        done
     fi
     env "${assigns[@]}" "$TEST_PYTHON" "$SERVER_CAPTURE_SCRIPT" "$@"
 }
@@ -244,6 +247,40 @@ def test_server_only_environment_reaches_the_server(tmp_path, script_name):
     _run(project, script_name, env)
     probe = Path(env["CAPTURE"] + ".probe")
     assert probe.read_text() == "value with spaces"
+
+
+@pytest.mark.parametrize("script_name", ["vllm_mi355x.sh", "sglang_mi355x.sh"])
+def test_server_only_environment_can_unset_a_variable(tmp_path, script_name):
+    project, env = _fixture(tmp_path, packaged=False)
+    env["MAGPIE_RUN_PHASE"] = "server"
+    env["MAGPIE_PROBE"] = "inherited"
+    env["MAGPIE_SERVER_UNSET_MAGPIE_PROBE"] = "1"
+    _run(project, script_name, env)
+    assert Path(env["CAPTURE"] + ".probe").read_text() == ""
+
+
+def test_server_env_prepend_adds_to_magpies_value():
+    common = (
+        Path(__file__).resolve().parents[1]
+        / "Magpie"
+        / "scripts"
+        / "benchmark"
+        / "magpie_bench_common.sh"
+    )
+    script = (
+        f'source "{common}"\n'
+        "magpie_server_env_prepend PYTHONPATH /tool\n"
+        'env "${MAGPIE_SERVER_ENV[@]}" printenv PYTHONPATH\n'
+    )
+    env = {
+        "PATH": os.environ["PATH"],
+        "PYTHONPATH": "/inherited",
+        "MAGPIE_SERVER_ENV_PYTHONPATH": "/site:/user",
+    }
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "/tool:/site:/user"
 
 
 def test_client_tokenizer_value_is_one_argument(tmp_path):

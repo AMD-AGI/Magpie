@@ -237,6 +237,52 @@ def test_tool_is_found_when_the_server_hides_its_import_path(tmp_path, flag):
     assert result["ready"] is (flag == "-P")
 
 
+def _vllm_source(root):
+    """vLLM source the stock check can read; importing it would fail."""
+    _package(root, "vllm")
+    (root / "vllm" / "config").mkdir()
+    (root / "vllm" / "config" / "profiler.py").write_text(
+        "class ProfilerConfig:\n"
+        "    detailed_trace_annotation: bool = False\n"
+        "    torch_profiler_with_stack: bool = True\n"
+    )
+
+
+def test_builtin_check_needs_no_tracelens(tmp_path):
+    _vllm_source(tmp_path / "serving")
+    result = _select(
+        tmp_path,
+        env=_environment(tmp_path / "serving"),
+        tool=None,
+        builtin=True,
+        capabilities=["detailed_annotations", "graph_capture_trace", "with_stack"],
+    )
+    assert result["enabled"] == ["detailed_annotations", "with_stack"]
+    assert result["unavailable"] == {
+        "graph_capture_trace": "the installed vllm does not support it"
+    }
+    assert result["layer"]["profiler_config"] == {
+        "detailed_trace_annotation": True,
+        "torch_profiler_with_stack": True,
+    }
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_builtin_check_reports_a_framework_the_server_cannot_import(tmp_path, hidden):
+    _vllm_source(tmp_path / "serving")
+    flag = ["-I"] if hidden else []
+    env = _environment(tmp_path / "serving" if hidden else tmp_path / "empty")
+    with pytest.raises(RuntimeError, match="stock profiling check.*not importable"):
+        _select(
+            tmp_path,
+            argv=[sys.executable, *flag, "-m", "vllm.entrypoints.openai.api_server"],
+            env=env,
+            tool=None,
+            builtin=True,
+            capabilities=["detailed_annotations"],
+        )
+
+
 def test_missing_shebang_interpreter_never_falls_back_to_host(tmp_path):
     _tool(tmp_path)
     script = tmp_path / "serve"

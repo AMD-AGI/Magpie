@@ -1203,7 +1203,11 @@ class BenchmarkMode:
             return False
 
     def _add_server_env(self, env_vars: dict[str, str], benchmark_script: str) -> None:
-        """Magpie's scripts apply ``MAGPIE_SERVER_ENV_<NAME>`` to the server only."""
+        """Magpie's scripts apply ``MAGPIE_SERVER_ENV_<NAME>`` to the server only.
+
+        The ``MAGPIE_SERVER_ENV_`` and ``MAGPIE_SERVER_UNSET_`` prefixes are
+        reserved; ``magpie_bench_common.sh`` describes how to add entries.
+        """
         if not self._server_env:
             return
         if self._is_magpie_script(benchmark_script):

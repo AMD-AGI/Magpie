@@ -110,6 +110,9 @@ Magpie turns on the capabilities listed in `profiler.tracelens.capabilities`
 that TraceLens reports available; each comes with the server arguments,
 environment variables, vLLM `--profiler-config` fields, or SGLang
 `/start_profile` fields that enable it. Magpie does not read framework versions.
+A local run with `auto_patch_runtime` off and no `capabilities` listed does not
+use TraceLens or need a checkout: Magpie's own check turns on the installed
+framework's stock options, as described under TraceLens analysis below.
 With `detailed_annotations: true`, the run fails before launch when TraceLens
 reports `detailed_annotations` unavailable. Other requested capabilities that
 are unavailable are listed in the launch evidence and capture manifests.
@@ -213,25 +216,27 @@ Without patching, Magpie uses `tracelens_patch detect`, which reports what the
 runtime already has without patching, and turns on the capabilities you list in
 `capabilities`. With nothing listed, a Docker run turns on the ones the stock
 framework provides (`source: upstream`); TraceLens tools such as the shape
-profiler load only when you list them. A local run with nothing listed does not
-run TraceLens's tool, needs no TraceLens checkout, and adds no TraceLens flags
-or environment to the server. On a local run, TraceLens's tool runs with the
-environment the server gets, including `benchmark.envs`, so a framework found
-through `benchmark.envs.PYTHONPATH` is detected.
+profiler load only when you list them.
 
-> **Migrating local runs:** before TraceLens chose the capabilities, a local
-> run turned on some profiling options by default. A local run now turns on
-> only what you list, so add the ones you relied on to `capabilities`:
->
-> | Framework | Previously on by default | Add to `capabilities` |
-> | --- | --- | --- |
-> | vLLM | `--profiler-config.capture_torch_profiler`, `--profiler-config.detailed_trace_annotation` | `graph_capture_trace`, `detailed_annotations` |
-> | SGLang | `--enable-profile-cuda-graph`, `SGLANG_PROFILE_WITH_STACK`, `SGLANG_PROFILE_RECORD_SHAPES`, plus `--enable-shape-discovery-for-cuda-graph-profile` when the installed SGLang had it | `graph_capture_trace`, `with_stack`, `record_shapes`, plus `kernel_shapes` for kernel shapes |
-> | ATOM | `--mark-trace`, plus `ATOM_ENABLE_DETAILED_ANNOTATION` when the installed ATOM had it | `trace_markers`, plus `detailed_annotations` |
->
-> Listing a capability does not patch the framework; it is turned on only if
-> the installed framework already has it. `kernel_shapes` loads TraceLens's
-> shape profiler into the server.
+A local run with nothing listed keeps the profiling options local runs have
+always had: `detailed_annotations`, `graph_capture_trace`, `record_shapes` and
+`with_stack` (`detailed_annotations`, `record_shapes` and `trace_markers` for
+ATOM), each only if the installed framework has it. Magpie checks this itself
+by reading the installed framework's source with the server's Python. It needs
+no TraceLens checkout, runs nothing from TraceLens, and writes its result to
+`<workspace>/tracelens/stock.json`. `kernel_shapes` and patching stay opt-in.
+Listing `capabilities` replaces this default; `capabilities: []` turns nothing
+on. SGLang's `--enable-shape-discovery-for-cuda-graph-profile`, which local
+runs used to add when the installed SGLang had it, is no longer added; list
+`kernel_shapes` for kernel shapes.
+
+On a local run, TraceLens's tool and Magpie's check run with the environment
+the server gets, including `benchmark.envs` with names in upper case, so a
+framework found through `benchmark.envs.PYTHONPATH` is detected.
+
+Listing a capability does not patch the framework; it is turned on only if the
+installed framework already has it. `kernel_shapes` loads TraceLens's shape
+profiler into the server.
 
 TraceLens reports each capability as available, with how to turn it on, or
 unavailable, with why. Magpie turns on the ones listed in `capabilities`
@@ -242,6 +247,13 @@ arguments. Environment variables and `PYTHONPATH` entries go only to the
 server process: Magpie's benchmark scripts receive them as
 `MAGPIE_SERVER_ENV_<NAME>`, so the benchmark client and the rest of the script
 are unchanged. Custom scripts get them in their whole environment instead.
+The `MAGPIE_SERVER_ENV_` and `MAGPIE_SERVER_UNSET_` prefixes are reserved for
+this. `MAGPIE_SERVER_UNSET_<NAME>=1` keeps `NAME` out of the server's
+environment. A script or tool that adds to the server's environment sets more
+`MAGPIE_SERVER_ENV_<NAME>` variables, or calls
+`magpie_server_env_prepend NAME VALUE` for path lists such as `PYTHONPATH`, and
+then `magpie_server_env`, both from `magpie_bench_common.sh`. A second `env`
+prefix on the server's launch line would replace those values instead.
 
 TraceLens's output is written to `<workspace>/tracelens/patch.json`. The
 benchmark report's `tracelens_analysis.preprocess` records what was enabled and

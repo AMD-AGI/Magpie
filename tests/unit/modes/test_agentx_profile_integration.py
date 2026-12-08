@@ -437,6 +437,7 @@ def _enhanced_runtime(config, tmp_path, framework, variant):
     (tool / "__main__.py").write_text(STUB_TRACELENS)
     (tool / "layer.json").write_text(json.dumps(layer))
     config.profiler.tracelens.tracelens_repo_path = str(tool.parent)
+    config.profiler.tracelens.capabilities = ["detailed_annotations"]
     spec["env"].update(PROFILE_TEST_ENHANCED="1")
     return layer
 
@@ -506,6 +507,53 @@ def test_enhanced_runtime_layer_and_two_captures_keep_shared_graph_evidence(
         expected = str(output / "capture_traces") if variant.endswith("_dir") else True
         assert options[variant] == expected
     _assert_single_server_and_client(config, starts)
+
+
+def test_local_run_without_opt_in_uses_stock_options_without_tracelens(
+    diagnostic_config, tmp_path, monkeypatch
+):
+    config = diagnostic_config
+    config.profiler.torch_profiler.detailed_annotations = True
+    # The server script's directory is on its import path, so the check finds
+    # this SGLang source; importing it would fail.
+    srt = tmp_path / "sglang" / "srt"
+    (srt / "managers").mkdir(parents=True)
+    (tmp_path / "sglang" / "__init__.py").write_text("raise RuntimeError('imported')\n")
+    (srt / "managers" / "io_struct.py").write_text(
+        "class ProfileReqInput:\n"
+        "    detailed_annotations: bool = False\n"
+        "    record_shapes: bool = False\n"
+    )
+    (srt / "server_args.py").write_text(
+        "class ServerArgs:\n    enable_profile_cuda_graph: bool = False\n"
+    )
+    (srt / "environ.py").write_text("SGLANG_GRAPH_BATCH_CAPTURE = 'x'\n")
+
+    def no_checkout(*args, **kwargs):
+        raise AssertionError("a local run without opt-in must not need TraceLens")
+
+    monkeypatch.setattr(
+        "Magpie.modes.benchmark.tracelens_runtime.resolve_tracelens_checkout",
+        no_checkout,
+    )
+    workspace = tmp_path / "stock"
+    result, _, error = runtime.execute_agentx(config, workspace, "mi355x")
+    assert result.success, error
+    receipt = read_launch_evidence(config, workspace)
+    tracelens = receipt["torch_profiler"]["tracelens"]
+    assert "without TraceLens" in tracelens["summary"]
+    assert tracelens["enabled"] == [
+        "detailed_annotations",
+        "graph_capture_trace",
+        "record_shapes",
+        "with_stack",
+    ]
+    argv = json.loads((_fixture(config) / "server.json").read_text())["argv"]
+    assert "--enable-profile-cuda-graph" in argv
+    [start] = _json_lines(_fixture(config) / "starts.jsonl")
+    assert start["body"]["detailed_annotations"] is True
+    assert start["body"]["record_shapes"] is True
+    assert receipt["runtime_environment"]["SGLANG_PROFILE_WITH_STACK"] == "True"
 
 
 def _multiple_profiles(config, *, framework="sglang", interval_seconds=0.05):

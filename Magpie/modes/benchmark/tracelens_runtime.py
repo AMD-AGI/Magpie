@@ -22,8 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
+from . import tracelens_layer
 from .config import BenchmarkConfig
-from .tracelens_layer import CONTAINER_CHECKOUT, IMAGE_RECEIPT, SCHEMA, TOOL_DIR_NAME
+from .tracelens_layer import CONTAINER_CHECKOUT, IMAGE_RECEIPT, TOOL_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -447,7 +448,7 @@ def _runtime_labels(framework: str, base_image_id: str, commit: str) -> Dict[str
 
 
 def _reusable_image(image: str, labels: Dict[str, str], result: Dict[str, Any]) -> bool:
-    """True when ``image`` exists, carries ``labels`` and has a TraceLens receipt."""
+    """True when ``image`` exists, carries ``labels`` and has a usable receipt."""
     if not docker_image_exists(image):
         return False
     actual = docker_image_labels(image)
@@ -461,11 +462,16 @@ def _reusable_image(image: str, labels: Dict[str, str], result: Dict[str, Any]) 
     )
     if stale is None:
         receipt = read_image_receipt(image) or {}
-        if (receipt.get("kind"), receipt.get("schema")) != (
-            "tracelens_patch.receipt",
-            SCHEMA,
-        ):
-            stale = f"{image} has no usable TraceLens receipt at {IMAGE_RECEIPT}"
+        if receipt.get("kind") != "tracelens_patch.receipt":
+            stale = f"{image} has no TraceLens receipt at {IMAGE_RECEIPT}"
+        else:
+            available = receipt.get("available")
+            try:
+                tracelens_layer.select(
+                    receipt, available if isinstance(available, dict) else ()
+                )
+            except tracelens_layer.TraceLensToolError as exc:
+                stale = f"{image} has an unusable TraceLens receipt: {exc}"
     if stale is None:
         return True
     logger.warning("Rebuilding a stale TraceLens image: %s", stale)
