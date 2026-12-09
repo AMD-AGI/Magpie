@@ -2,10 +2,9 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # See LICENSE for license information.
 ###############################################################################
-"""Inspect profiling support with the interpreter that will launch the server.
+"""Ask TraceLens which capabilities the server's runtime has, using its interpreter.
 
-This module and its child probe use only the standard library. Importing the
-framework's configuration classes does not instantiate a model or a GPU worker.
+Standard library only: it runs inside the serving image.
 """
 
 from __future__ import annotations
@@ -17,124 +16,14 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import subprocess
 from typing import Any
 
-_RESULT_PREFIX = "MAGPIE_PROFILE_CAPABILITIES="
-_PYTHON_NAME = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
-_PROBE_SCRIPT = r"""
-import dataclasses
-import importlib
-import json
-import sys
-
-framework, script_directory = sys.argv[1:3]
-if script_directory and not (getattr(sys.flags, "safe_path", False) or sys.flags.isolated):
-    sys.path[0] = script_directory
-
-def fields(cls):
-    names = set()
-    for base in cls.__mro__:
-        names.update(getattr(base, "__annotations__", {}))
-    if dataclasses.is_dataclass(cls):
-        names.update(field.name for field in dataclasses.fields(cls))
-    for attribute in ("model_fields", "__fields__", "__struct_fields__"):
-        names.update(getattr(cls, attribute, {}) or {})
-    return names
-
-if framework == "sglang":
-    server = importlib.import_module("sglang.srt.server_args")
-    requests = importlib.import_module("sglang.srt.managers.io_struct")
-    request_types = [getattr(requests, name) for name in
-                     ("ProfileReqInput", "ProfileReq") if hasattr(requests, name)]
-    if not request_types:
-        raise RuntimeError("SGLang lacks ProfileReqInput and ProfileReq")
-    request_fields = set.intersection(*(fields(cls) for cls in request_types))
-    server_fields = fields(server.ServerArgs)
-    value = {
-        "annotation_field": next((name for name in
-            ("roofline_annotations", "detailed_annotations")
-            if name in request_fields), None),
-        "shape_discovery": "shape_discovery" in request_fields,
-        "graph_capture": "enable_profile_cuda_graph" in server_fields,
-        "graph_shape_discovery":
-            "enable_shape_discovery_for_cuda_graph_profile" in server_fields,
-    }
+if __package__:
+    from . import tracelens_layer
 else:
-    config = importlib.import_module("vllm.config")
-    cls = getattr(config, "ProfilerConfig", None)
-    if cls is None:
-        cls = importlib.import_module("vllm.config.profiler").ProfilerConfig
-    names = fields(cls)
-    value = {
-        "annotation_field": ("detailed_trace_annotation"
-                             if "detailed_trace_annotation" in names else None),
-        "capture_field": next((name for name in
-            ("capture_torch_profiler_dir", "capture_torch_profiler")
-            if name in names), None),
-    }
-print("MAGPIE_PROFILE_CAPABILITIES=" + json.dumps(value, sort_keys=True))
-"""
+    import tracelens_layer
 
-
-def validate_profile_capabilities(framework: str, value: Any) -> dict[str, Any]:
-    """Validate and canonicalize capabilities persisted in launch evidence.
-
-    Shape discovery is optional for SGLang annotations. Graph support is reported
-    separately so callers can require it only for graph-mode captures.
-    """
-    if framework not in {"sglang", "vllm"}:
-        raise ValueError("AgentX detailed profiling supports SGLang and vLLM")
-    if not isinstance(value, dict):
-        raise ValueError("AgentX profile capabilities must be an object")
-    expected = (
-        {
-            "annotation_field",
-            "shape_discovery",
-            "graph_capture",
-            "graph_shape_discovery",
-        }
-        if framework == "sglang"
-        else {"annotation_field", "capture_field"}
-    )
-    if value.keys() - expected:
-        raise ValueError(
-            f"Unknown AgentX profile capability fields: {sorted(value.keys() - expected)}"
-        )
-    if expected - value.keys():
-        raise ValueError(
-            f"Missing AgentX profile capability fields: {sorted(expected - value.keys())}"
-        )
-    if framework == "sglang":
-        if value["annotation_field"] not in (
-            "roofline_annotations",
-            "detailed_annotations",
-        ):
-            raise ValueError(
-                "SGLang lacks profile request roofline_annotations/detailed_annotations"
-            )
-        for name in ("shape_discovery", "graph_capture", "graph_shape_discovery"):
-            if type(value[name]) is not bool:
-                raise ValueError(f"SGLang profile capability {name} must be boolean")
-        return {
-            "annotation_field": value["annotation_field"],
-            "shape_discovery": value["shape_discovery"],
-            "graph_capture": value["graph_capture"],
-            "graph_shape_discovery": value["graph_shape_discovery"],
-        }
-    if value["annotation_field"] != "detailed_trace_annotation":
-        raise ValueError("vLLM ProfilerConfig lacks detailed_trace_annotation")
-    if value["capture_field"] not in (
-        "capture_torch_profiler_dir",
-        "capture_torch_profiler",
-    ):
-        raise ValueError(
-            "vLLM ProfilerConfig lacks capture_torch_profiler_dir/capture_torch_profiler"
-        )
-    return {
-        "annotation_field": "detailed_trace_annotation",
-        "capture_field": value["capture_field"],
-    }
+_PYTHON_NAME = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
 
 
 def _resolve_executable(executable: str, env: dict[str, str], cwd: Path) -> str:
@@ -157,10 +46,11 @@ def _resolve_executable(executable: str, env: dict[str, str], cwd: Path) -> str:
 
 def _python_prefix(
     argv: list[str], env: dict[str, str], cwd: Path
-) -> tuple[list[str], str]:
+) -> tuple[list[str], str, bool]:
     executable = _resolve_executable(argv[0], env, cwd)
     arguments = argv[1:]
     script_directory = ""
+    ignores_environment = False
     if not _PYTHON_NAME.fullmatch(Path(executable).name):
         with open(executable, "rb") as handle:
             line = handle.readline(4096)
@@ -202,25 +92,32 @@ def _python_prefix(
             prefix.extend(arguments[index : index + 2])
             index += 2
             continue
-        if re.fullmatch(r"-[bBdEHiIOPqRsSuv]+", arg) or arg.startswith(("-W", "-X")):
-            # -i would hang the probe after -c. Its import semantics are unchanged.
-            retained = arg.replace("i", "") if not arg.startswith(("-W", "-X")) else arg
+        if arg.startswith(("-W", "-X")):
+            prefix.append(arg)
+            index += 1
+            continue
+        if re.fullmatch(r"-[bBdEHiIOPqRsSuv]+", arg):
+            # -i would leave the tool at an interactive prompt; -E, -I and -P
+            # would hide the TraceLens checkout, which reaches the tool through
+            # PYTHONPATH. -I also implies -s, which is kept.
+            ignores_environment |= "E" in arg or "I" in arg
+            retained = re.sub("[iEP]", "", arg.replace("I", "s"))
             if retained != "-":
                 prefix.append(retained)
             index += 1
             continue
         raise ValueError(f"Unsupported server Python option {arg!r}: {executable}")
-    return prefix, script_directory
+    return prefix, script_directory, ignores_environment
 
 
-def probe_profile_capabilities(
+def tracelens_capabilities(
     framework: str,
     argv: list[str],
     env: dict[str, str],
     cwd: str | Path,
     timeout: float,
+    tracelens: dict[str, Any],
 ) -> dict[str, Any]:
-    """Probe the selected server runtime; never substitute the Magpie interpreter."""
     if framework not in {"sglang", "vllm"}:
         raise ValueError("AgentX detailed profiling supports SGLang and vLLM")
     if (
@@ -229,50 +126,72 @@ def probe_profile_capabilities(
         or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
         or not argv[0]
     ):
-        raise ValueError("AgentX profile probe requires the resolved server argv")
+        raise ValueError("AgentX TraceLens launch requires the resolved server argv")
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("AgentX profile probe timeout must be positive and finite")
+        raise ValueError("AgentX TraceLens launch timeout must be positive and finite")
+    builtin = bool((tracelens or {}).get("builtin"))
+    tool = (tracelens or {}).get("tool")
+    if not builtin and (
+        not isinstance(tool, str) or not Path(tool, "__main__.py").is_file()
+    ):
+        raise RuntimeError(
+            f"AgentX detailed annotations need TraceLens's tracelens_patch; not found: {tool!r}"
+        )
     location = Path(cwd).absolute()
     try:
-        prefix, script_directory = _python_prefix(argv, env, location)
+        prefix, script_directory, ignores_environment = _python_prefix(
+            argv, env, location
+        )
     except (OSError, ValueError) as exc:
         raise RuntimeError(
-            f"Cannot select profile probe interpreter for {argv[0]!r}: {exc}"
+            f"Cannot select the TraceLens interpreter for {argv[0]!r}: {exc}"
         ) from exc
-    label = shlex.join(prefix)
+    server_path = "" if ignores_environment else env.get("PYTHONPATH", "")
+    pythonpath = os.pathsep.join(
+        part for part in (script_directory, server_path) if part
+    )
+    if not builtin:
+        pythonpath = tracelens_layer.tool_pythonpath(tool, pythonpath)
+    tool_env = dict(env)
+    if pythonpath:
+        tool_env["PYTHONPATH"] = pythonpath
+    else:
+        tool_env.pop("PYTHONPATH", None)
+    receipt = tracelens.get("receipt")
+    capabilities = tracelens.get("capabilities", tracelens_layer.DEFAULT_CAPABILITIES)
     try:
-        result = subprocess.run(
-            [*prefix, "-c", _PROBE_SCRIPT, framework, script_directory],
-            env=env,
-            cwd=location,
-            timeout=timeout,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
+        if builtin:
+            out = tracelens_layer.run_tool(
+                [*prefix, *tracelens_layer.stock_command(framework)],
+                timeout=timeout,
+                env=tool_env,
+                cwd=location,
+                label=f"{shlex.join(prefix)} <Magpie stock profiling check> {framework}",
+            )
+        elif receipt and Path(receipt).is_file() and not tracelens.get("prepare"):
+            try:
+                out = json.loads(Path(receipt).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise tracelens_layer.TraceLensToolError(
+                    f"cannot read TraceLens receipt {receipt}: {exc}"
+                ) from exc
+        else:
+            if tracelens.get("prepare"):
+                args = tracelens_layer.apply_command(
+                    framework, "copy", receipt, tracelens.get("site")
+                )
+            else:
+                args = tracelens_layer.detect_command(
+                    framework, tracelens.get("tools_dir")
+                )
+            out = tracelens_layer.run_tool(
+                [*prefix, *args], timeout=timeout, env=tool_env, cwd=location
+            )
+        if tracelens.get("stock"):
+            capabilities = tracelens_layer.stock(out, capabilities)
+        return tracelens_layer.select(out, capabilities)
+    except tracelens_layer.TraceLensToolError as exc:
+        step = "stock profiling check" if builtin else "TraceLens"
         raise RuntimeError(
-            f"AgentX {framework} profile capability probe timed out using {label}"
-        ) from exc
-    except OSError as exc:
-        raise RuntimeError(
-            f"AgentX {framework} profile capability probe failed using {label}: {exc}"
-        ) from exc
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[-2000:]
-        raise RuntimeError(
-            f"AgentX {framework} profile capability probe failed using {label}: {detail}"
-        )
-    lines = [
-        line[len(_RESULT_PREFIX) :]
-        for line in result.stdout.splitlines()
-        if line.startswith(_RESULT_PREFIX)
-    ]
-    try:
-        if len(lines) != 1:
-            raise ValueError("probe did not return exactly one capability object")
-        return validate_profile_capabilities(framework, json.loads(lines[0]))
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError(
-            f"AgentX {framework} detailed profiling unavailable using {label}: {exc}"
+            f"AgentX {framework} {step} failed using {shlex.join(prefix)}: {exc}"
         ) from exc

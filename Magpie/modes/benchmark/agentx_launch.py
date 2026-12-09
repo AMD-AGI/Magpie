@@ -73,6 +73,36 @@ DEFAULT_ENV: dict[str, dict[str, str]] = {
     "vllm": {"VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "1800"},
 }
 
+_RUNTIME_ENV_NAMES = frozenset(
+    {"PATH", "PYTHONPATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "GPU_ARCHS"}
+)
+_RUNTIME_ENV_PREFIXES = (
+    "SGLANG_",
+    "VLLM_",
+    "ATOM_",
+    "TRACELENS_",
+    "AITER_",
+    "TRITON_",
+    "TORCH_",
+    "PYTORCH_",
+    "HIP_",
+    "ROCR_",
+    "HSA_",
+    "NCCL_",
+    "RCCL_",
+    "OMP_",
+)
+
+
+def _recorded_runtime_name(name: str) -> bool:
+    """Whether launch evidence records this server environment variable."""
+    return (
+        name in _RUNTIME_ENV_NAMES or name.startswith(_RUNTIME_ENV_PREFIXES)
+    ) and not any(
+        word in name.upper() for word in ("TOKEN", "PASSWORD", "SECRET", "API_KEY")
+    )
+
+
 PROTECTED_ENV = frozenset(
     {
         "PROFILE",
@@ -411,6 +441,11 @@ def read_launch_evidence(config: BenchmarkConfig, workspace: Path) -> dict[str, 
     expected_env = {name: overrides["env"].get(name) for name in names}
     if evidence.get("effective_env") != expected_env:
         raise ValueError("AgentX effective server environment mismatch")
+    prepended = evidence.get("prepended_env", {})
+    if not isinstance(prepended, dict) or any(
+        not isinstance(value, str) for value in prepended.values()
+    ):
+        raise ValueError("AgentX prepended server environment evidence is invalid")
     if not isinstance(evidence.get("base_env"), dict) or set(
         evidence["base_env"]
     ) != set(names):
@@ -451,15 +486,11 @@ def read_launch_evidence(config: BenchmarkConfig, workspace: Path) -> dict[str, 
                 settings,
                 workspace,
                 profiling.get("capture_id"),
-                capabilities=profiling.get("capabilities"),
+                tracelens=profiling.get("tracelens"),
                 launch_overrides=config.agentx.launch_overrides,
             )
-            if settings.get("detailed_annotations") and not profiling.get(
-                "capabilities"
-            ):
-                raise ValueError(
-                    "AgentX detailed annotation capability evidence is missing"
-                )
+            if settings.get("detailed_annotations") and not profiling.get("tracelens"):
+                raise ValueError("AgentX TraceLens launch evidence is missing")
             if profiling != spec["torch_profiler"]:
                 raise ValueError("AgentX profiler configuration evidence mismatch")
             if (
@@ -468,16 +499,14 @@ def read_launch_evidence(config: BenchmarkConfig, workspace: Path) -> dict[str, 
                 != spec["env"]["SGLANG_TORCH_PROFILER_DIR"]
             ):
                 raise ValueError("AgentX profiler output environment mismatch")
-            if config.framework == "sglang" and settings.get("detailed_annotations"):
-                for name in (
-                    "SGLANG_PROFILE_WITH_STACK",
-                    "SGLANG_PROFILE_RECORD_SHAPES",
-                    "SGLANG_GRAPH_BATCH_CAPTURE",
+            for name in (
+                (profiling.get("tracelens") or {}).get("layer", {}).get("env", {})
+            ):
+                if (
+                    _recorded_runtime_name(name)
+                    and runtime.get(name) != spec["env"][name]
                 ):
-                    if runtime.get(name) != spec["env"][name]:
-                        raise ValueError(
-                            f"AgentX annotation environment mismatch: {name}"
-                        )
+                    raise ValueError(f"AgentX annotation environment mismatch: {name}")
         elif profiling is not None:
             raise ValueError("Unexpected AgentX profiler launch evidence")
         if evidence.get("owner") != "magpie":
@@ -504,12 +533,14 @@ def prepare_server_launch(
     workspace: Path,
     *,
     server_spec: dict[str, Any] | None = None,
+    env_prepend: dict[str, list[str]] | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, Any]]:
     """Attest a Magpie-owned server in its actual runtime, after setup.
 
     The caller immediately spawns the returned argv/environment. This function
     must run inside the serving container for Docker jobs. The client never
     invokes it, so client setup cannot overwrite the server's receipt.
+    ``env_prepend`` path entries go in front of the overridden values.
     """
     workspace.mkdir(parents=True, exist_ok=True)
     receipt = workspace / "agentx_server_launch.json"
@@ -543,6 +574,12 @@ def prepare_server_launch(
         # where the environment already carries one -- the recipe's env is already in it by now.
         if name not in request["unset_env"]:
             child_env.setdefault(name, value)
+    effective_env = {name: child_env.get(name) for name in touched}
+    for name, entries in (env_prepend or {}).items():
+        rest = child_env.get(name, "").split(os.pathsep)
+        child_env[name] = os.pathsep.join(
+            [*entries, *(part for part in rest if part and part not in entries)]
+        )
 
     sources = {}
     for name, expected in request["source_files"].items():
@@ -573,7 +610,7 @@ def prepare_server_launch(
         "base_argv": list(argv),
         "effective_argv": effective,
         "base_env": base_env,
-        "effective_env": {name: child_env.get(name) for name in touched},
+        "effective_env": effective_env,
         "overrides_sha256": digest(request),
         "source_files": sources,
         "absent_source_files": request["absent_source_files"],
@@ -581,38 +618,11 @@ def prepare_server_launch(
         "runtime_environment": {
             name: value
             for name, value in sorted(child_env.items())
-            if (
-                name
-                in {
-                    "PATH",
-                    "PYTHONPATH",
-                    "LD_LIBRARY_PATH",
-                    "LIBRARY_PATH",
-                    "GPU_ARCHS",
-                }
-                or name.startswith(
-                    (
-                        "SGLANG_",
-                        "VLLM_",
-                        "AITER_",
-                        "TRITON_",
-                        "TORCH_",
-                        "PYTORCH_",
-                        "HIP_",
-                        "ROCR_",
-                        "HSA_",
-                        "NCCL_",
-                        "RCCL_",
-                        "OMP_",
-                    )
-                )
-            )
-            and not any(
-                word in name.upper()
-                for word in ("TOKEN", "PASSWORD", "SECRET", "API_KEY")
-            )
+            if _recorded_runtime_name(name)
         },
     }
+    if env_prepend:
+        evidence["prepended_env"] = {name: child_env[name] for name in env_prepend}
     if server_spec is not None:
         if server_spec.get("torch_profiler"):
             evidence["torch_profiler"] = server_spec["torch_profiler"]

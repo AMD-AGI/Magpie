@@ -84,7 +84,7 @@ fi
 
 set -x
 if [[ "$PHASE" == "server" || "$PHASE" == "all" ]]; then
-  setsid python3 -m atom.entrypoints.openai_server \
+  setsid env "${MAGPIE_SERVER_ENV[@]}" python3 -m atom.entrypoints.openai_server \
     --model "$MODEL" \
     -tp "$TP" \
     --server-port "$PORT" \

@@ -89,7 +89,7 @@ def profile_server_spec(
     workspace: Path,
     capture_id: str,
     *,
-    capabilities: dict[str, Any] | None = None,
+    tracelens: dict[str, Any] | None = None,
     launch_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind framework instrumentation and its output directory into launch evidence."""
@@ -100,29 +100,20 @@ def profile_server_spec(
     annotations = settings.get("detailed_annotations", False)
     if type(annotations) is not bool:
         raise ValueError("AgentX profiler detailed_annotations must be a boolean")
-    if capabilities is not None:
+    if tracelens is not None:
         if not annotations:
-            raise ValueError("Unexpected AgentX annotation capabilities")
+            raise ValueError("Unexpected AgentX TraceLens capabilities")
         if __package__:
-            from .agentx_profile_capabilities import validate_profile_capabilities
-        else:
-            from agentx_profile_capabilities import validate_profile_capabilities
-        capabilities = validate_profile_capabilities(spec["framework"], capabilities)
-        if __package__:
+            from . import tracelens_layer
             from .agentx_launch import apply_launch_args
         else:
+            import tracelens_layer
             from agentx_launch import apply_launch_args
+        tracelens = tracelens_layer.validate_result(tracelens)
+        layer = tracelens["layer"]
         effective_args = apply_launch_args(
             spec["argv"], launch_overrides or {"version": 1}, spec["framework"]
         )
-        effective_flags = {
-            arg.split("=", 1)[0].replace("_", "-") for arg in effective_args
-        }
-        enforce_eager = False
-        for arg in effective_args:
-            name = arg.replace("_", "-")
-            if name in {"--enforce-eager", "--no-enforce-eager"}:
-                enforce_eager = name == "--enforce-eager"
     count = settings.get("num_profiles", 1)
     if type(count) is not int or count <= 0:
         raise ValueError("AgentX profiler num_profiles must be a positive integer")
@@ -162,12 +153,14 @@ def profile_server_spec(
         "capture_id": capture_id,
         "trace_dir": str(directory),
     }
-    if capabilities is not None:
-        instrumentation["capabilities"] = capabilities
+    if tracelens is not None:
+        instrumentation["tracelens"] = tracelens
     if any(
         arg.replace("_", "-").startswith("--profiler-config") for arg in derived["argv"]
     ):
         raise ValueError("AgentX profiler configuration must be owned by Magpie")
+    if tracelens is not None:
+        derived["argv"] += tracelens_layer.merge_args(effective_args, layer)
     if derived["framework"] == "vllm":
         options = {
             "profiler": "torch",
@@ -177,19 +170,11 @@ def profile_server_spec(
             "torch_profiler_use_gzip": True,
             "torch_profiler_dump_cuda_time_total": False,
         }
-        if capabilities is not None:
-            options.update(
-                detailed_trace_annotation=True,
-                torch_profiler_record_shapes=True,
-                torch_profiler_with_stack=True,
+        if tracelens is not None:
+            extra, _clashes = tracelens_layer.profiler_config(
+                layer, output_directory, owned=options
             )
-            if not enforce_eager:
-                field = capabilities["capture_field"]
-                options[field] = (
-                    str(output_directory / "capture_traces")
-                    if field == "capture_torch_profiler_dir"
-                    else True
-                )
+            options.update(extra)
         derived["argv"] += [
             "--profiler-config",
             json.dumps(
@@ -202,27 +187,11 @@ def profile_server_spec(
         derived.setdefault("env", {})["SGLANG_TORCH_PROFILER_DIR"] = str(
             output_directory
         )
-        if capabilities is not None:
-            derived["env"].update(
-                SGLANG_PROFILE_WITH_STACK="True",
-                SGLANG_PROFILE_RECORD_SHAPES="True",
-                SGLANG_GRAPH_BATCH_CAPTURE="True",
-            )
-            if "--disable-cuda-graph" not in effective_flags:
-                if not capabilities["graph_capture"]:
-                    raise ValueError(
-                        "SGLang detailed annotations with CUDA graphs require graph profiling support"
-                    )
-                for name, flag in (
-                    ("graph_capture", "--enable-profile-cuda-graph"),
-                    (
-                        "graph_shape_discovery",
-                        "--enable-shape-discovery-for-cuda-graph-profile",
-                    ),
-                ):
-                    if capabilities[name] and flag not in effective_flags:
-                        derived["argv"].append(flag)
     else:
         raise ValueError("AgentX torch profiling supports SGLang and vLLM")
+    if tracelens is not None:
+        env = derived.setdefault("env", {})
+        for name, value in layer["env"].items():
+            env.setdefault(name, value)
     derived["torch_profiler"] = instrumentation
     return derived

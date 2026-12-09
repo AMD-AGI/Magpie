@@ -102,26 +102,28 @@ Ordinary torch traces and PyTorch TraceLens reports work with
 `detailed_annotations: false` (the default). Enhanced shape and roofline
 diagnostics require a framework runtime instrumented for those annotations.
 Opt in with `detailed_annotations: true` or
-`--torch-profiler-detailed-annotations`; Magpie probes the actual server Python
-environment before launch and rejects missing required capabilities. It does
-not patch the pinned InferenceX checkout. Supply the instrumented image or
-source overlay before enabling this option.
+`--torch-profiler-detailed-annotations`. Before launch, Magpie asks TraceLens's
+`tracelens_patch`, run with the server's own Python interpreter, which
+capabilities the runtime has. It reads the receipt of an image TraceLens has
+patched, runs `apply` for a runtime Magpie patches itself, or runs `detect`.
+Magpie turns on the capabilities listed in `profiler.tracelens.capabilities`
+that TraceLens reports available; each comes with the server arguments,
+environment variables, vLLM `--profiler-config` fields, or SGLang
+`/start_profile` fields that enable it. Magpie does not read framework versions.
+A local run with `auto_patch_runtime` off and no `capabilities` listed does not
+use TraceLens or need a checkout: Magpie's own check turns on the installed
+framework's stock options, as described under TraceLens analysis below.
+With `detailed_annotations: true`, the run fails before launch when TraceLens
+reports `detailed_annotations` unavailable. Other requested capabilities that
+are unavailable are listed in the launch evidence and capture manifests.
+Magpie does not patch the pinned InferenceX checkout; supply an image that
+TraceLens has patched, or a local runtime, before enabling this option.
 
-For SGLang, Magpie enables shape/stack recording and selects
-the supported `roofline_annotations` or older `detailed_annotations` request
-field. Shape discovery is optional: Magpie sends `shape_discovery` and adds the
-graph shape-discovery flag only when the respective capability is supported.
-SGLang runtimes with `detailed_annotations` but no shape discovery can still
-capture annotated traces. With CUDA graphs enabled,
-graph profiling support is still required; Magpie does not disable graphs to
-work around missing support. The launch evidence and capture manifests retain
-the actual capability flags, including absent shape-discovery support.
-For vLLM, it sets detailed trace annotations,
-shape/stack recording, and the supported graph-capture profiler field. An eager
-server stays eager. Callers pass the canonical setting above; Magpie owns the
-framework-specific profiler flags and environment. Enhanced annotation support
-does not by itself prove that a trace contains every shape needed for roofline
-analysis; downstream analysis must still validate its inputs.
+Arguments and environment variables already present in the server launch keep
+their configured values. Magpie keeps ownership of the capture window, step
+count, and trace output directories. Enhanced annotation support does not by
+itself prove that a trace contains every shape needed for roofline analysis;
+downstream analysis must still validate its inputs.
 
 For repeated captures, the benchmark report records each kernel summary in
 `agentx_metrics.profile_analyses`; its top-level `kernel_summary` and
@@ -190,27 +192,90 @@ needed InferenceX profiling helpers for the run, splits the rank-0 trace, and
 runs reports for all inference stages. Use `analysis_mode: pytorch` to keep the
 legacy direct PyTorch report flow.
 
-For Docker benchmarks, `auto_patch_runtime` defaults to `true`. When TraceLens
-inference mode is enabled and the selected runtime image is not already
-TraceLens-ready, Magpie builds a derived image from supported official
-vLLM/SGLang tags using the public TraceLens workflow scripts. The derived image
-is tagged locally as `magpie-tracelens-<framework>:...` and reused on later runs.
-If no TraceLens source path is configured, Magpie shallow clones the official
-TraceLens `main` branch to
-`$XDG_CACHE_HOME/magpie/TraceLens` (or `~/.cache/magpie/TraceLens`) and reuses
-that checkout. It does not scan other local directories for TraceLens. Set
-`profiler.tracelens.tracelens_repo_path` or `TRACELENS_REPO_PATH` to use a
-specific checkout instead. An invalid explicit path is reported as an error and
-does not fall back to `main`.
+`auto_patch_runtime` defaults to `true` for Docker runs and `false` for local
+runs, where Magpie uses the framework you installed as it is. For Docker, Magpie
+builds one derived image per base image, TraceLens commit, and framework. The
+build runs TraceLens's `tracelens_patch apply` inside the image; TraceLens
+decides whether the installed framework needs a patch set, applies it when it
+does, adds its tools, and installs the TraceLens CLI for post-processing. Its
+receipt, `/opt/tracelens/receipt.json`, records the patch status and the
+capabilities the patched runtime has. The derived image is tagged locally as
+`magpie-tracelens-<framework>:<digest>`, or `runtime_patch_image_tag` if set,
+and reused on later runs. Before reusing an image, Magpie checks its labels
+(TraceLens commit, framework and base image) and its receipt, and rebuilds it if
+either does not match, for example an image an older Magpie left under a custom
+tag. With `auto_patch_runtime: false`, the configured image is used unchanged.
 
-Framework patches apply to vLLM v0.14-v0.25 and to SGLang. ATOM needs no
-framework patch. vLLM v0.26.0 and
-later ship `capture_torch_profiler` and `detailed_trace_annotation` upstream, so
-Magpie skips the patch build for them. Such an image still needs the TraceLens
-CLI for the container-side postprocess, so when TraceLens is not already
-importable Magpie derives a `magpie-tracelens-<framework>:tlonly-...` image that
-only installs TraceLens on top of the base image. Images that already have
-TraceLens are used unchanged.
+Before each run, Magpie reads that receipt from the image. For a local run with
+`auto_patch_runtime: true`, Magpie runs `tracelens_patch apply` in copy mode,
+which mirrors the installed framework into `<workspace>/tracelens/site` and
+patches the mirror, then launches the server with that site first on
+`PYTHONPATH`. The installed packages are not modified.
+
+Without patching, Magpie uses `tracelens_patch detect`, which reports what the
+runtime already has without patching, and turns on the capabilities you list in
+`capabilities`. With nothing listed, a Docker run turns on the ones the stock
+framework provides (`source: upstream`); TraceLens tools such as the shape
+profiler load only when you list them.
+
+A local run with nothing listed keeps the profiling options local runs have
+always had: `detailed_annotations`, `graph_capture_trace`, `record_shapes` and
+`with_stack` (`detailed_annotations`, `record_shapes` and `trace_markers` for
+ATOM), each only if the installed framework has it. Magpie checks this itself
+by reading the installed framework's source with the server's Python. It needs
+no TraceLens checkout, runs nothing from TraceLens, and writes its result to
+`<workspace>/tracelens/stock.json`. `kernel_shapes` and patching stay opt-in.
+Listing `capabilities` replaces this default; `capabilities: []` turns nothing
+on. SGLang's `--enable-shape-discovery-for-cuda-graph-profile`, which local
+runs used to add when the installed SGLang had it, is no longer added; list
+`kernel_shapes` for kernel shapes.
+
+On a local run, TraceLens's tool and Magpie's check run with the environment
+the server gets, including `benchmark.envs` with names in upper case, so a
+framework found through `benchmark.envs.PYTHONPATH` is detected.
+
+Listing a capability does not patch the framework; it is turned on only if the
+installed framework already has it. `kernel_shapes` loads TraceLens's shape
+profiler into the server.
+
+TraceLens reports each capability as available, with how to turn it on, or
+unavailable, with why. Magpie turns on the ones listed in `capabilities`
+(default when patching: `detailed_annotations`, `graph_capture_trace`,
+`record_shapes`, `with_stack`, `kernel_shapes`, `trace_markers`); names a
+framework does not define are skipped. Server flags go into the server's
+arguments. Environment variables and `PYTHONPATH` entries go only to the
+server process: Magpie's benchmark scripts receive them as
+`MAGPIE_SERVER_ENV_<NAME>`, so the benchmark client and the rest of the script
+are unchanged. Custom scripts get them in their whole environment instead.
+The `MAGPIE_SERVER_ENV_` and `MAGPIE_SERVER_UNSET_` prefixes are reserved for
+this. `MAGPIE_SERVER_UNSET_<NAME>=1` keeps `NAME` out of the server's
+environment. A script or tool that adds to the server's environment sets more
+`MAGPIE_SERVER_ENV_<NAME>` variables, or calls
+`magpie_server_env_prepend NAME VALUE` for path lists such as `PYTHONPATH`, and
+then `magpie_server_env`, both from `magpie_bench_common.sh`. A second `env`
+prefix on the server's launch line would replace those values instead.
+
+TraceLens's output is written to `<workspace>/tracelens/patch.json`. The
+benchmark report's `tracelens_analysis.preprocess` records what was enabled and
+the layer TraceLens asked for (`tracelens`), and the environment Magpie gave the
+server (`server_env`). Set `require_ready: true` to fail the run when a
+requested capability is unavailable; otherwise Magpie warns and continues.
+AgentX profiling checks `require_ready` too, before it starts the server. When
+AgentX `launch_overrides` set `PYTHONPATH`, the TraceLens entries go in front of
+the override, and the launch evidence records the final value
+(`prepended_env`).
+
+If no TraceLens source path is configured, Magpie keeps a clone at
+`$XDG_CACHE_HOME/magpie/TraceLens` (or `~/.cache/magpie/TraceLens`) and
+fetches `profiler.tracelens.tracelens_ref` (default `main`) into it before use.
+Each fetched commit gets its own checkout under `TraceLens-commits/<commit>`
+next to the clone, so switching refs never changes a checkout already in use.
+Without network access, Magpie reuses the commit last fetched for that ref.
+It does not scan other local directories for TraceLens. Set
+`profiler.tracelens.tracelens_repo_path` or `TRACELENS_REPO_PATH` to use a
+specific checkout instead. A checkout without `tracelens_patch/` is reported as
+an error and does not fall back to the cache. Local changes in an explicit
+checkout produce a new image tag.
 
 To install an optional local TraceLens extension in the derived image, set
 `extension_wheel_path`:
@@ -266,36 +331,22 @@ Magpie logs a warning and continues without architecture-specific roofline
 data. An explicit `tracelens.gpu_arch_config` takes priority and is passed as
 `--gpu_arch_json_path`.
 
-For vLLM, TraceLens inference mode automatically adds
-`--profiler-config.capture_torch_profiler True` and
-`--profiler-config.detailed_trace_annotation True`, along with the computed
-steady-state `delay_iterations` and `max_iterations`. Graph-capture traces are
-written to `torch_trace/capture_traces/`. It also adds
+For vLLM, Magpie adds the profiler-config fields TraceLens asks for (detailed
+trace annotation and graph capture where the build supports them), along with
+the computed steady-state `delay_iterations` and `max_iterations`. Graph-capture
+traces are written to `torch_trace/capture_traces/`. It also adds
 `--profiler-config.torch_profiler_dump_cuda_time_total False`, which skips the
 per-kernel totals table that vLLM builds in each worker when the profiler stops;
 set the flag to `True` in `EXTRA_VLLM_ARGS` to keep the table.
 
-For SGLang, TraceLens inference mode automatically adds
-`--enable-profile-cuda-graph` and sets `SGLANG_PROFILE_WITH_STACK`,
-`SGLANG_PROFILE_RECORD_SHAPES`, and `SGLANG_GRAPH_BATCH_CAPTURE`. Note the plural
-in `SGLANG_PROFILE_RECORD_SHAPES`; the singular form is silently ignored. It also
-adds `--enable-shape-discovery-for-cuda-graph-profile` when the configured Docker
-image name looks like a TraceLens-patched SGLang image, such as
-`tracelens-sglang:*` or `magpie-tracelens-sglang:*`. For local runs, Magpie also
-detects whether the installed SGLang exposes the patched server argument. For
-other SGLang builds, keep patched-runtime-only flags explicit in
-`EXTRA_SGLANG_ARGS`.
+For SGLang, the server arguments (such as `--enable-profile-cuda-graph`), the
+`SGLANG_PROFILE_*` environment, and the `/start_profile` fields come from
+TraceLens. Magpie adds the request fields to the InferenceX client's profile
+request next to its own `start_step` and `num_steps`.
 
-For ATOM, TraceLens inference mode always sets `ATOM_PROFILER_MORE=1` and adds
-`--mark-trace`; both are stock ATOM and work on every build. The roofline
-annotations additionally need `ATOM_ENABLE_DETAILED_ANNOTATION`, which was
-upstreamed in ROCm/ATOM#477 and is present in builds from 2026-07-22 onward.
-Because ATOM nightlies are date-tagged rather than versioned, Magpie probes the
-runtime for that variable instead of comparing versions, and on older builds
-warns and continues without it. The probe reads `atom/utils/envs.py` from the
-image rather than importing it, since importing ATOM requires a GPU and would
-fail in the CPU-only probe container. ATOM writes one trace per rank, so traces
-and graph captures land under
+For ATOM, TraceLens supplies `ATOM_PROFILER_MORE=1`, `--mark-trace`, and
+`ATOM_ENABLE_DETAILED_ANNOTATION` on builds that support it. ATOM writes one
+trace per rank, so traces and graph captures land under
 `torch_trace/rank_<N>/` and `torch_trace/rank_<N>/capture_traces/` rather than at
 the top level; analysis uses rank 0. ATOM runs through its own runner script,
 which already defaults `--num-prompts` to `CONC * 10`, so Magpie does not patch

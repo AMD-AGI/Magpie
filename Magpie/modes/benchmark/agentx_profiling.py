@@ -566,15 +566,15 @@ def capture_profile(
     annotations = settings.get("detailed_annotations", False)
     if type(annotations) is not bool:
         raise ValueError("AgentX detailed_annotations must be a boolean")
-    capabilities = None
+    tracelens = None
     if annotations:
         if __package__:
-            from .agentx_profile_capabilities import validate_profile_capabilities
+            from . import tracelens_layer
         else:
-            from agentx_profile_capabilities import validate_profile_capabilities
-        capabilities = validate_profile_capabilities(
-            framework, settings.get("capabilities")
-        )
+            import tracelens_layer
+        if settings.get("tracelens") is None:
+            raise ValueError("AgentX detailed annotations need TraceLens capabilities")
+        tracelens = tracelens_layer.validate_result(settings["tracelens"])
     phase_timeout = _positive_seconds(phase_timeout_seconds, "phase_timeout_seconds")
     capture_timeout = _positive_seconds(
         settings.get("capture_timeout_seconds", 300), "capture_timeout_seconds"
@@ -609,8 +609,8 @@ def capture_profile(
         "phase_start_ns": None,
         "trace_files": [],
     }
-    if capabilities is not None:
-        capture["capabilities"] = capabilities
+    if tracelens is not None:
+        capture["tracelens"] = tracelens_layer.summary(tracelens)
     attempted = False
     failure: BaseException | None = None
 
@@ -637,14 +637,10 @@ def capture_profile(
                 "activities": ["CPU", "GPU"],
                 "profile_prefix": trace_dir.name,
             }
-            if capabilities is not None:
+            if tracelens is not None:
                 body.update(
-                    with_stack=True,
-                    record_shapes=True,
-                    **{capabilities["annotation_field"]: True},
+                    tracelens_layer.profile_request(tracelens["layer"], owned=body)
                 )
-                if capabilities["shape_discovery"]:
-                    body["shape_discovery"] = True
         deadline = time.monotonic() + capture_timeout
         if (
             measurement_duration_seconds is not None
@@ -842,8 +838,14 @@ def capture_profiles(
         "profiles": [],
         "trace_files": [],
     }
-    if settings.get("capabilities") is not None:
-        summary["capabilities"] = settings["capabilities"]
+    if settings.get("tracelens") is not None:
+        if __package__:
+            from . import tracelens_layer
+        else:
+            import tracelens_layer
+        summary["tracelens"] = tracelens_layer.summary(
+            tracelens_layer.validate_result(settings["tracelens"])
+        )
     if planned_count < count:
         summary["stop_reason"] = "duration_cap"
     preparing = True

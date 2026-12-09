@@ -121,7 +121,7 @@ if [[ "$PHASE" == "server" || "$PHASE" == "all" ]]; then
   )
   SERVER_CMD+=("${PROFILER_ARGS[@]}")
   SERVER_CMD+=("${EXTRA_VLLM_ARGV[@]}")
-  setsid "${SERVER_CMD[@]}" > "$SERVER_LOG" 2>&1 &
+  setsid env "${MAGPIE_SERVER_ENV[@]}" "${SERVER_CMD[@]}" > "$SERVER_LOG" 2>&1 &
 
   SERVER_PID=$!
   if [[ "$PHASE" == "all" ]]; then

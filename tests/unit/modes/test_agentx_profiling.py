@@ -118,28 +118,55 @@ def test_replay_ending_before_first_delayed_capture_is_a_failure(harness):
     assert not any(url.endswith("/start_profile") for url, _ in harness.calls)
 
 
-@pytest.mark.parametrize("field", ["roofline_annotations", "detailed_annotations"])
-@pytest.mark.parametrize("shape", [False, True])
-def test_sglang_enhanced_request_uses_probed_field(harness, field, shape):
-    capabilities = {
-        "annotation_field": field,
-        "shape_discovery": shape,
-        "graph_capture": True,
-        "graph_shape_discovery": True,
+def _tracelens(profile_request):
+    return {
+        "ready": True,
+        "summary": "sglang 0.5.21: no patch needed",
+        "degraded": [],
+        "patch_status": "not_needed",
+        "tracelens_commit": "0" * 40,
+        "enabled": ["detailed_annotations"],
+        "unavailable": {},
+        "layer": {
+            "args": [],
+            "env": {},
+            "env_prepend": {},
+            "profiler_config": {},
+            "profiler_config_dirs": {},
+            "profile_request": profile_request,
+        },
     }
+
+
+@pytest.mark.parametrize("field", ["roofline_annotations", "detailed_annotations"])
+def test_sglang_enhanced_request_carries_tracelens_fields(harness, field):
+    tracelens = _tracelens(
+        {field: True, "record_shapes": True, "with_stack": True, "num_steps": 999}
+    )
     result = harness.run(
-        settings={"detailed_annotations": True, "capabilities": capabilities}
+        settings={"detailed_annotations": True, "tracelens": tracelens}
     )
     body = next(body for url, body in harness.calls if url.endswith("/start_profile"))
     assert body[field] is True
-    if shape:
-        assert body["shape_discovery"] is True
-    else:
-        assert "shape_discovery" not in body
     assert body["record_shapes"] is True
     assert body["with_stack"] is True
-    assert result["capabilities"] == capabilities
-    assert manifest(harness)["capabilities"] == capabilities
+    assert body["num_steps"] != 999
+    assert "shape_discovery" not in body
+    expected = {
+        "ready": True,
+        "summary": "sglang 0.5.21: no patch needed",
+        "enabled": ["detailed_annotations"],
+        "degraded": [],
+        "patch_status": "not_needed",
+        "tracelens_commit": "0" * 40,
+    }
+    assert result["tracelens"] == expected
+    assert manifest(harness)["tracelens"] == expected
+
+
+def test_detailed_annotations_without_tracelens_layer_is_rejected(harness):
+    with pytest.raises(ValueError, match="TraceLens"):
+        harness.run(settings={"detailed_annotations": True})
 
 
 def test_rank_trace_mapping_uses_validated_global_rank_with_repeated_local_tp(harness):

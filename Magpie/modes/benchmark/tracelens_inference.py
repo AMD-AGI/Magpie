@@ -17,7 +17,6 @@ from __future__ import annotations
 import csv
 import gzip
 import json
-import importlib.util
 import logging
 import os
 import re
@@ -33,17 +32,35 @@ from ...utils.gpu import detect_gpu
 from .config import BenchmarkConfig
 from .inferencex import resolve_benchmark_serving, resolve_inferencex_root
 from .tracelens import ensure_tracelens_installed
-from .tracelens_runtime import ATOM_DETAILED_ANNOTATION_SCRIPT, docker_image_probe
+from . import tracelens_layer
+from .tracelens_layer import CONTAINER_CHECKOUT, IMAGE_RECEIPT, IMAGE_TOOLS
+from .tracelens_runtime import resolve_tracelens_checkout
 
 logger = logging.getLogger(__name__)
 
 BACKUP_SUFFIX = ".tracelens.bak"
 CLI_SPLIT_TRACE = "TraceLens_split_trace"
 CLI_INFERENCE_REPORT = "TraceLens_generate_perf_report_pytorch_inference"
-ATOM_MARK_TRACE_FLAG = "--mark-trace"
-SGLANG_PROFILE_CUDA_GRAPH_FLAG = "--enable-profile-cuda-graph"
 SGLANG_GRAPH_CAPTURE_DIR = "graph_capture_profile"
-SGLANG_SHAPE_DISCOVERY_FLAG = "--enable-shape-discovery-for-cuda-graph-profile"
+TRACELENS_TOOL_TIMEOUT_SECONDS = 300
+# A TraceLens layer never overrides these.
+VLLM_PROFILER_CONFIG_OWNED = {
+    "profiler",
+    "torch_profiler_dir",
+    "delay_iterations",
+    "max_iterations",
+    "ignore_frontend",
+    "torch_profiler_dump_cuda_time_total",
+}
+SGLANG_PROFILE_REQUEST_OWNED = {
+    "start_step",
+    "num_steps",
+    "merge_profiles",
+    "profile_by_stage",
+    "output_dir",
+    "activities",
+    "profile_prefix",
+}
 TRACELENS_PLATFORM_PROBE_SCRIPT = (
     "import sys; "
     "from TraceLens.Agent.Analysis.utils.arch_utils import list_platforms; "
@@ -150,32 +167,20 @@ def resolve_tl_extension(envs: Dict[str, Any]) -> Optional[str]:
     return ":".join(modules) or None
 
 
-def is_tracelens_patched_sglang_image(image_name: Optional[str]) -> bool:
-    """Detect image names that are expected to carry TraceLens SGLang patches."""
-    if not image_name:
-        return False
-
-    lowered = image_name.lower()
-    return "tracelens" in lowered and "sglang" in lowered
-
-
-def host_sglang_supports_shape_discovery() -> bool:
-    """Detect whether the host SGLang install supports the patched flag."""
+def docker_image_env(image: str) -> Dict[str, str]:
+    """The environment a container of ``image`` starts with."""
+    proc = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{json .Config.Env}}", image],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return {}
     try:
-        from sglang.srt.server_args import ServerArgs  # type: ignore[import-not-found]
-    except Exception:
-        return False
-    return hasattr(ServerArgs, "enable_shape_discovery_for_cuda_graph_profile")
-
-
-def host_atom_supports_detailed_annotation() -> bool:
-    """Detect whether the host ATOM install carries the detailed-annotation patch."""
-    try:
-        spec = importlib.util.find_spec("atom")
-        envs_py = Path(spec.origin).parent / "utils" / "envs.py"  # type: ignore[arg-type]
-        return "ATOM_ENABLE_DETAILED_ANNOTATION" in envs_py.read_text(errors="ignore")
-    except Exception:
-        return False
+        entries = json.loads(proc.stdout) or []
+    except ValueError:
+        return {}
+    return dict(entry.split("=", 1) for entry in entries if "=" in entry)
 
 
 def compute_steady_state_iters(
@@ -430,41 +435,188 @@ class TraceLensInferencePipeline:
         result["max_iterations"] = max_iters
         result["delay_iterations"] = delay_iters
 
+        before = dict(envs)
         try:
+            tracelens, server_base_env = self._tracelens_capabilities(
+                workspace, runtime
+            )
+            result["tracelens"] = tracelens
+            layer = tracelens["layer"]
+            result["server_env"] = self._apply_layer(
+                envs, layer, result, server_base_env
+            )
+
             # ATOM ships its own runner and does not source InferenceX benchmark_lib.sh.
             if self.config.framework != "atom":
                 self._patch_benchmark_lib(result)
 
             if self.config.framework == "vllm":
-                self._prepare_vllm_env(envs, max_iters, delay_iters)
+                self._prepare_vllm_env(
+                    envs, max_iters, delay_iters, layer, result, workspace
+                )
             elif self.config.framework == "sglang":
-                self._prepare_sglang_env(envs, max_iters, delay_iters, result)
-            elif self.config.framework == "atom":
-                self._prepare_atom_env(envs, result, runtime)
+                self._patch_sglang_benchmark_serving(
+                    max_iters,
+                    delay_iters,
+                    result,
+                    tracelens_layer.profile_request(layer, SGLANG_PROFILE_REQUEST_OWNED),
+                )
         except Exception:
             self.restore()
             raise
 
         result["env_updates"] = {
             key: envs.get(key)
-            for key in sorted(
-                {
-                    "NUM_PROMPTS",
-                    "TL_EXTENSION",
-                    "EXTRA_ATOM_ARGS",
-                    "EXTRA_VLLM_ARGS",
-                    "EXTRA_SGLANG_ARGS",
-                    "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
-                    "ATOM_PROFILER_MORE",
-                    "ATOM_ENABLE_DETAILED_ANNOTATION",
-                    "SGLANG_PROFILE_WITH_STACK",
-                    "SGLANG_PROFILE_RECORD_SHAPES",
-                    "SGLANG_GRAPH_BATCH_CAPTURE",
-                }
-            )
-            if key in envs
+            for key in sorted(envs)
+            if key == "NUM_PROMPTS" or before.get(key) != envs.get(key)
         }
         return result
+
+    def _tracelens_capabilities(
+        self, workspace: Path, runtime: Optional[Dict[str, Any]]
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Select TraceLens capabilities and return the server's inherited env."""
+        framework = self.config.framework
+        run_mode = self.config.run_mode
+        patches = self.tl_config.patches(run_mode)
+        requested = self.tl_config.requested_capabilities(run_mode)
+        add_stock = self.tl_config.adds_stock_capabilities(run_mode)
+        if self.tl_config.builtin_stock(run_mode):
+            return self._stock_capabilities(workspace)
+        if not requested and not add_stock:
+            summary = (
+                "TraceLens left the framework as installed: auto_patch_runtime is "
+                "off and capabilities is empty"
+            )
+            logger.info(summary)
+            nothing = {"ready": True, "summary": summary, "layer": {}}
+            return tracelens_layer.validate_result(nothing), {}
+        tool = (runtime or {}).get("tracelens_tool")
+        if not tool:
+            tool = str(
+                resolve_tracelens_checkout(
+                    self.tl_config.tracelens_repo_path, self.tl_config.tracelens_ref
+                ).tool
+            )
+        state = workspace / "tracelens"
+        state.mkdir(parents=True, exist_ok=True)
+
+        tool_env = None
+        if self.config.is_local:
+            server_base_env, tool_env, python = self._local_tool_env()
+            tool_env["PYTHONPATH"] = tracelens_layer.tool_pythonpath(
+                tool, tool_env.get("PYTHONPATH")
+            )
+            if patches:
+                args = tracelens_layer.apply_command(
+                    framework,
+                    "copy",
+                    str(state / "receipt.json"),
+                    str(state / "site"),
+                )
+            else:
+                args = tracelens_layer.detect_command(framework)
+            command = [python, *args]
+        else:
+            image = str(self.config.docker_image)
+            command = ["docker", "run", "--rm", "--network", "none", "--entrypoint"]
+            if patches:
+                command += ["cat", image, IMAGE_RECEIPT]
+            else:
+                checkout = Path(tool).resolve().parent
+                command += [
+                    "python3",
+                    "-v",
+                    f"{checkout}:{CONTAINER_CHECKOUT}:ro",
+                    "-w",
+                    CONTAINER_CHECKOUT,
+                    image,
+                    *tracelens_layer.detect_command(framework, IMAGE_TOOLS),
+                ]
+            server_base_env = docker_image_env(image)
+
+        out = tracelens_layer.run_tool(
+            command, timeout=TRACELENS_TOOL_TIMEOUT_SECONDS, env=tool_env
+        )
+        (state / "patch.json").write_text(json.dumps(out, indent=2) + "\n")
+        if add_stock:
+            requested = tracelens_layer.stock(out, requested)
+        return self._select(out, requested), server_base_env
+
+    def _local_tool_env(self) -> Tuple[Dict[str, str], Dict[str, str], str]:
+        """The server's inherited env, the env it runs with, and its ``python3``."""
+        server_base_env = dict(os.environ)
+        tool_env = {
+            **server_base_env,
+            **{
+                name: str(value)
+                for name, value in self.config.get_env_vars().items()
+                if value is not None
+            },
+        }
+        python = shutil.which("python3", path=tool_env.get("PATH")) or sys.executable
+        return server_base_env, tool_env, python
+
+    def _stock_capabilities(
+        self, workspace: Path
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Turn on the installed framework's own profiling options, without TraceLens."""
+        framework = self.config.framework
+        if not tracelens_layer.stock_capabilities(framework):
+            summary = f"Magpie knows no stock profiling options for {framework}"
+            logger.info(summary)
+            nothing = {"ready": True, "summary": summary, "layer": {}}
+            return tracelens_layer.validate_result(nothing), {}
+        server_base_env, tool_env, python = self._local_tool_env()
+        out = tracelens_layer.run_tool(
+            [python, *tracelens_layer.stock_command(framework)],
+            timeout=TRACELENS_TOOL_TIMEOUT_SECONDS,
+            env=tool_env,
+            label=f"{python} <Magpie stock profiling check> {framework}",
+        )
+        state = workspace / "tracelens"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "stock.json").write_text(json.dumps(out, indent=2) + "\n")
+        return (
+            self._select(out, tracelens_layer.stock_capabilities(framework)),
+            server_base_env,
+        )
+
+    def _select(self, out: Dict[str, Any], requested: List[str]) -> Dict[str, Any]:
+        tracelens = tracelens_layer.select(out, requested)
+        logger.info("TraceLens: %s", tracelens["summary"])
+        logger.info(
+            "TraceLens capabilities enabled: %s", ", ".join(tracelens["enabled"])
+        )
+        for item in tracelens["degraded"]:
+            logger.warning("TraceLens capability unavailable: %s", item)
+        if self.tl_config.require_ready:
+            tracelens_layer.require_ready(tracelens, "TraceLens inference analysis")
+        return tracelens
+
+    def _apply_layer(
+        self,
+        envs: Dict[str, Any],
+        layer: Dict[str, Any],
+        result: Dict[str, Any],
+        server_base_env: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Add the layer's server flags; return the environment only the server gets."""
+        extra_key = f"EXTRA_{self.config.framework.upper()}_ARGS"
+        server_args = shlex.split(str(envs.get(extra_key, "") or ""))
+        flags = tracelens_layer.merge_args(server_args, layer)
+        append_flag_value_args(envs, extra_key, [(flag, None) for flag in flags])
+        server_env = dict(envs)
+        for name in tracelens_layer.merge_env(server_env, layer):
+            warning = f"Keeping the configured {name}; TraceLens asked for {layer['env'][name]!r}"
+            logger.warning(warning)
+            result["warnings"].append(warning)
+        tracelens_layer.prepend_env(server_env, layer, server_base_env)
+        return {
+            name: str(value)
+            for name, value in server_env.items()
+            if name not in envs or str(envs[name]) != str(value)
+        }
 
     def analyze(
         self,
@@ -745,13 +897,25 @@ class TraceLensInferencePipeline:
         envs: Dict[str, Any],
         max_iters: int,
         delay_iters: int,
+        layer: Dict[str, Any],
+        result: Dict[str, Any],
+        workspace: Path,
     ) -> None:
+        trace_dir = (
+            workspace / "torch_trace" if self.config.is_local else Path("/workspace/torch_trace")
+        )
+        options, clashes = tracelens_layer.profiler_config(
+            layer, trace_dir, VLLM_PROFILER_CONFIG_OWNED
+        )
+        for name in clashes:
+            warning = f"Ignoring TraceLens profiler-config {name}: Magpie owns it"
+            logger.warning(warning)
+            result["warnings"].append(warning)
         append_flag_value_args(
             envs,
             "EXTRA_VLLM_ARGS",
             [
-                ("--profiler-config.capture_torch_profiler", "True"),
-                ("--profiler-config.detailed_trace_annotation", "True"),
+                *((f"--profiler-config.{name}", value) for name, value in options.items()),
                 ("--profiler-config.delay_iterations", delay_iters),
                 ("--profiler-config.max_iterations", max_iters),
                 ("--profiler-config.ignore_frontend", "True"),
@@ -760,68 +924,6 @@ class TraceLensInferencePipeline:
             ],
         )
         envs.setdefault("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "1200")
-
-    def _prepare_sglang_env(
-        self,
-        envs: Dict[str, Any],
-        max_iters: int,
-        delay_iters: int,
-        result: Dict[str, Any],
-    ) -> None:
-        envs["SGLANG_PROFILE_WITH_STACK"] = "True"
-        envs["SGLANG_PROFILE_RECORD_SHAPES"] = "True"
-        envs["SGLANG_GRAPH_BATCH_CAPTURE"] = "True"
-        sglang_args: List[Tuple[str, Any]] = [
-            (SGLANG_PROFILE_CUDA_GRAPH_FLAG, None),
-        ]
-        if self._should_enable_sglang_shape_discovery():
-            sglang_args.append((SGLANG_SHAPE_DISCOVERY_FLAG, None))
-
-        append_flag_value_args(
-            envs,
-            "EXTRA_SGLANG_ARGS",
-            sglang_args,
-        )
-        self._patch_sglang_benchmark_serving(max_iters, delay_iters, result)
-
-    def _prepare_atom_env(
-        self,
-        envs: Dict[str, Any],
-        result: Dict[str, Any],
-        runtime: Optional[Dict[str, Any]],
-    ) -> None:
-        # --mark-trace and ATOM_PROFILER_MORE are stock ATOM; only the detailed
-        # annotations need the upstream patch.
-        envs["ATOM_PROFILER_MORE"] = "1"
-        append_flag_value_args(envs, "EXTRA_ATOM_ARGS", [(ATOM_MARK_TRACE_FLAG, None)])
-
-        if runtime and "atom_detailed_annotation" in runtime:
-            supported = bool(runtime["atom_detailed_annotation"])
-        elif self.config.is_local:
-            supported = host_atom_supports_detailed_annotation()
-        else:
-            supported = bool(self.config.docker_image) and docker_image_probe(
-                self.config.docker_image,
-                ATOM_DETAILED_ANNOTATION_SCRIPT,
-            )
-
-        if not supported:
-            warning = (
-                "ATOM runtime does not carry the detailed-annotation patch "
-                "(ROCm/ATOM#477, builds from 2026-07-22); roofline annotations "
-                "will be missing from the analysis."
-            )
-            logger.warning(warning)
-            result["warnings"].append(warning)
-            return
-
-        envs["ATOM_ENABLE_DETAILED_ANNOTATION"] = "1"
-
-    def _should_enable_sglang_shape_discovery(self) -> bool:
-        """Only enable TraceLens-patched SGLang flags for known patched runtimes."""
-        return is_tracelens_patched_sglang_image(
-            self.config.docker_image
-        ) or (self.config.is_local and host_sglang_supports_shape_discovery())
 
     def _patch_benchmark_lib(self, result: Dict[str, Any]) -> None:
         path = (
@@ -853,7 +955,9 @@ class TraceLensInferencePipeline:
         max_iters: int,
         delay_iters: int,
         result: Dict[str, Any],
+        profile_request: Optional[Dict[str, Any]] = None,
     ) -> None:
+        """Put TraceLens's request fields and Magpie's window into /start_profile."""
         path = resolve_benchmark_serving(self.config.inferencex_path)
         # Legacy clients keep this dict on one line; packaged infx clients use
         # multiple lines. Match the known request fields, not source formatting.
@@ -861,15 +965,17 @@ class TraceLensInferencePipeline:
             r'"num_steps"\s*:\s*1,\s*"merge_profiles"\s*:\s*True,'
             r'\s*"profile_by_stage"\s*:\s*True'
         )
-        steady_format = (
-            '"shape_discovery": True, "detailed_annotations": True, '
+        window = (
             '"start_step": %s, "num_steps": %s, '
             '"merge_profiles": False, "profile_by_stage": False'
         )
-        steady_repl = steady_format % (delay_iters, max_iters)
-        self._recover_interrupted_patch(
-            path, result, common_anchor, re.escape(steady_format) % (r"\d+", r"\d+")
+        fields = "".join(
+            f"{json.dumps(name)}: {value!r}, "
+            for name, value in sorted((profile_request or {}).items())
         )
+        steady_repl = fields + window % (delay_iters, max_iters)
+        earlier = r'(?:"\w+": [^,{}]+, )*' + re.escape(window) % (r"\d+", r"\d+")
+        self._recover_interrupted_patch(path, result, common_anchor, earlier)
         text = path.read_text(encoding="utf-8")
         if steady_repl in text:
             return
@@ -1898,20 +2004,15 @@ def is_tracelens_inference_enabled(config: BenchmarkConfig) -> bool:
 
 
 __all__ = [
-    "ATOM_MARK_TRACE_FLAG",
     "CLI_INFERENCE_REPORT",
     "CLI_SPLIT_TRACE",
     "InferencePhasePick",
-    "SGLANG_PROFILE_CUDA_GRAPH_FLAG",
-    "SGLANG_SHAPE_DISCOVERY_FLAG",
     "TraceLensInferencePipeline",
     "append_flag_value_args",
     "compute_steady_state_iters",
+    "docker_image_env",
     "fit_window_to_run",
-    "host_atom_supports_detailed_annotation",
-    "host_sglang_supports_shape_discovery",
     "is_tracelens_inference_enabled",
-    "is_tracelens_patched_sglang_image",
     "resolve_tl_extension",
     "trace_arch_platform_from_runner",
 ]

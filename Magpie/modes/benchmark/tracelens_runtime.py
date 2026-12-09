@@ -3,17 +3,13 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""
-TraceLens-ready benchmark runtime image preparation.
-
-TraceLens inference mode needs framework runtime patches for some vLLM/SGLang
-versions. This module uses the public TraceLens workflow build scripts to derive
-patched Docker images from supported official runtime images.
-"""
+"""TraceLens-ready runtime images, built by TraceLens's ``tracelens_patch apply``."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import json
 import logging
 import os
 import re
@@ -21,278 +17,113 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
+from . import tracelens_layer
 from .config import BenchmarkConfig
+from .tracelens_layer import CONTAINER_CHECKOUT, IMAGE_RECEIPT, TOOL_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
-
-TRACELENS_INFERENCE_WORKFLOW = Path("examples/custom_workflows/inference_analysis")
 TRACELENS_REPO_URL = "https://github.com/AMD-AGI/TraceLens.git"
-TRACELENS_REPO_BRANCH = "main"
-TRACELENS_CLONE_TIMEOUT_SECONDS = 300
-SGLANG_PATCH_ROOT = TRACELENS_INFERENCE_WORKFLOW / "sglang_roofline_patches"
-VLLM_PATCH_DIR = TRACELENS_INFERENCE_WORKFLOW / "vllm_patches"
-FRAMEWORK_PACKAGE_NAMES = {
-    "sglang": "sglang",
-    "vllm": "vllm",
-}
+TRACELENS_GIT_TIMEOUT_SECONDS = 300
+_SYNCED: Dict[tuple, "TraceLensCheckout"] = {}
 
-VLLM_UPSTREAM_PROFILER_MINOR = 26
-TRACELENS_ONLY_PATCH_VERSION = "tlonly"
+TRACELENS_LABEL = "org.opencontainers.image.tracelens"
+EXTENSION_SHA256_LABEL = "org.opencontainers.image.tracelens-extension.sha256"
 
-PACKAGE_VERSION_SCRIPT = r"""
-import importlib.metadata as metadata
-import sys
-
-print(metadata.version(sys.argv[1]))
-"""
-
-TRACELENS_IMPORT_SCRIPT = (
-    "import importlib.util; print(importlib.util.find_spec('TraceLens') is not None)"
-)
-
-# ATOM nightlies are date-tagged, so capability is probed rather than versioned.
-# Importing atom pulls in a GPU-dependent chain that fails in a CPU-only probe
-# container, so read the env module's source instead of importing it.
-ATOM_DETAILED_ANNOTATION_SCRIPT = (
-    "import importlib.util, pathlib;"
-    " spec = importlib.util.find_spec('atom');"
-    " envs = pathlib.Path(spec.origin).parent / 'utils' / 'envs.py';"
-    " print('ATOM_ENABLE_DETAILED_ANNOTATION' in envs.read_text(errors='ignore'))"
-)
-
-TRACELENS_OVERLAY_DOCKERFILE = """\
-FROM {base_image}
-COPY . /tmp/TraceLens
-RUN python3 -m pip install --no-cache-dir /tmp/TraceLens && rm -rf /tmp/TraceLens
+TRACELENS_RUNTIME_DOCKERFILE = f"""\
+ARG BASE_IMAGE
+FROM ${{BASE_IMAGE}}
+ARG FRAMEWORK
+ARG TRACELENS_COMMIT
+ARG BASE_IMAGE_ID
+COPY . {CONTAINER_CHECKOUT}
+RUN cd {CONTAINER_CHECKOUT} \\
+    && TRACELENS_COMMIT="${{TRACELENS_COMMIT}}" python3 -m {TOOL_DIR_NAME} \\
+        apply --framework "${{FRAMEWORK}}" --mode in-place --receipt {IMAGE_RECEIPT} \\
+    && cd / \\
+    && python3 -m pip install --no-cache-dir {CONTAINER_CHECKOUT} \\
+    && rm -rf {CONTAINER_CHECKOUT}
+LABEL {TRACELENS_LABEL}.commit=${{TRACELENS_COMMIT}} \\
+      {TRACELENS_LABEL}.framework=${{FRAMEWORK}} \\
+      {TRACELENS_LABEL}.base-image-id=${{BASE_IMAGE_ID}}
 WORKDIR /workspace
 """
 
 
-def is_tracelens_ready_runtime_image(framework: str, image_name: Optional[str]) -> bool:
-    """Return whether the Docker image name already looks TraceLens-ready."""
-    if not image_name:
-        return False
+@dataclass(frozen=True)
+class TraceLensCheckout:
+    """A TraceLens source checkout and the commit that identifies it."""
 
-    lowered = image_name.lower()
-    return "tracelens" in lowered and framework.lower() in lowered
+    path: Path
+    commit: str
+    source: str
+
+    @property
+    def tool(self) -> Path:
+        return self.path / TOOL_DIR_NAME
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "tracelens_repo_path": str(self.path),
+            "tracelens_commit": self.commit,
+            "tracelens_source": self.source,
+            "tracelens_tool": str(self.tool),
+        }
 
 
-def _version_key(version: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in re.findall(r"\d+", version))
+def _has_tool(path: Path) -> bool:
+    return (path / TOOL_DIR_NAME / "__main__.py").is_file()
 
 
-def _sort_semver_versions(versions: set[str]) -> list[str]:
-    return sorted(versions, key=_version_key)
-
-
-def available_tracelens_sglang_patch_versions(tracelens_repo: Path) -> list[str]:
-    """Return SGLang versions supported by the selected TraceLens checkout."""
-    workflow_dir = tracelens_repo / TRACELENS_INFERENCE_WORKFLOW
-    patch_root = tracelens_repo / SGLANG_PATCH_ROOT
-
-    patch_versions = {
-        match.group(1).replace("_", ".")
-        for patch_dir in patch_root.glob("sglang_*")
-        if patch_dir.is_dir()
-        and (match := re.match(r"sglang_((?:\d+_)+\d+)$", patch_dir.name))
-    }
-
-    build_script = workflow_dir / "build_docker_sglang.sh"
-    if not build_script.is_file():
-        return []
-
-    script_versions = {
-        match.group(1)
-        for match in re.finditer(
-            r"^\s*(\d+(?:\.\d+)+)(?:[)|])",
-            build_script.read_text(encoding="utf-8", errors="replace"),
-            re.MULTILINE,
+def _git(path: Path, *args: str, check: bool = True) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True,
+            text=True,
+            timeout=TRACELENS_GIT_TIMEOUT_SECONDS,
+            check=False,
         )
-    }
-
-    return _sort_semver_versions(patch_versions & script_versions)
-
-
-def _parse_sglang_patch_version(version_text: str) -> Optional[str]:
-    match = re.search(r"(?:^|[^0-9])v?(\d+\.\d+\.\d+)(?:[^0-9]|$)", version_text)
-    if not match:
-        return None
-    return match.group(1)
+    except FileNotFoundError as exc:
+        raise RuntimeError("git is not installed or not on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"git {' '.join(args)} timed out in {path}") from exc
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"git {' '.join(args)} failed in {path}: {detail}")
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def infer_sglang_patch_version(
-    image_name: str,
-    tracelens_repo: Optional[Path] = None,
-    installed_version: Optional[str] = None,
-) -> Optional[str]:
-    """Infer TraceLens SGLang patch version from package version or image tag."""
-    patch_version = (
-        _parse_sglang_patch_version(installed_version)
-        if installed_version
-        else None
-    )
-    if patch_version is None:
-        patch_version = _parse_sglang_patch_version(image_name.lower())
-    if patch_version is None:
-        return None
-
-    if (
-        tracelens_repo is not None
-        and patch_version
-        not in available_tracelens_sglang_patch_versions(tracelens_repo)
-    ):
-        return None
-    return patch_version
+def _checkout_identity(path: Path) -> str:
+    """HEAD, plus a digest of local changes so edited checkouts get new images."""
+    head = _git(path, "rev-parse", "HEAD", check=False)
+    if not head:
+        return "unversioned-" + _tree_digest(path / TOOL_DIR_NAME)
+    status = _git(path, "status", "--porcelain", "--untracked-files=all", check=False)
+    if not status:
+        return head
+    digest = hashlib.sha256(status.encode())
+    digest.update(_git(path, "diff", "HEAD", "--binary", check=False).encode())
+    for line in status.splitlines():
+        if line.startswith("??"):
+            untracked = path / line[3:]
+            if untracked.is_file():
+                digest.update(untracked.read_bytes())
+    return f"{head}-dirty-{digest.hexdigest()[:12]}"
 
 
-def _sort_vllm_patch_versions(versions: set[str]) -> list[str]:
-    return sorted(versions, key=lambda version: int(version.removeprefix("v")))
-
-
-def available_tracelens_vllm_patch_versions(tracelens_repo: Path) -> list[str]:
-    """Return vLLM versions supported by the selected TraceLens checkout."""
-    workflow_dir = tracelens_repo / TRACELENS_INFERENCE_WORKFLOW
-    patch_dir = tracelens_repo / VLLM_PATCH_DIR
-
-    patch_versions = {
-        f"v{match.group(1)}"
-        for patch_file in patch_dir.glob("config_vllm_v0.*.0.patch")
-        if (match := re.match(r"config_vllm_v0\.(\d+)\.0\.patch$", patch_file.name))
-    }
-
-    build_script = workflow_dir / "build_docker_vllm.sh"
-    if not build_script.is_file():
-        return []
-
-    script_versions = {
-        f"v{match.group(1)}"
-        for match in re.finditer(
-            r"^\s*v(\d+)\)",
-            build_script.read_text(encoding="utf-8", errors="replace"),
-            re.MULTILINE,
-        )
-    }
-
-    return _sort_vllm_patch_versions(patch_versions & script_versions)
-
-
-def _parse_vllm_patch_version(version_text: str) -> Optional[str]:
-    match = re.search(r"(?:^|[^0-9])v?0\.(\d+)(?:\.\d+)?", version_text.lower())
-    if not match:
-        return None
-    return f"v{int(match.group(1))}"
-
-
-def vllm_profiler_options_are_upstream(
-    image_name: str,
-    installed_version: Optional[str] = None,
-) -> bool:
-    """Return whether this vLLM ships the TraceLens profiler options upstream."""
-    parsed = (
-        _parse_vllm_patch_version(installed_version) if installed_version else None
-    ) or _parse_vllm_patch_version(image_name)
-    if parsed is None:
-        return False
-    return int(parsed.removeprefix("v")) >= VLLM_UPSTREAM_PROFILER_MINOR
-
-
-def infer_vllm_patch_version(
-    image_name: str,
-    tracelens_repo: Optional[Path] = None,
-    installed_version: Optional[str] = None,
-) -> Optional[str]:
-    """Infer TraceLens vLLM patch shorthand such as v19."""
-    patch_version = (
-        _parse_vllm_patch_version(installed_version)
-        if installed_version
-        else None
-    )
-    if patch_version is None:
-        patch_version = _parse_vllm_patch_version(image_name)
-    if patch_version is None:
-        return None
-
-    if (
-        tracelens_repo is not None
-        and patch_version not in available_tracelens_vllm_patch_versions(tracelens_repo)
-    ):
-        return None
-    return patch_version
-
-
-def _vllm_patch_error(
-    base_image: str,
-    tracelens_repo: Path,
-    installed_version: Optional[str] = None,
-) -> str:
-    inferred = infer_vllm_patch_version(base_image, installed_version=installed_version)
-    if inferred is None:
-        return (
-            "TraceLens auto_patch_runtime cannot infer a vLLM version from "
-            f"image {base_image!r} or installed package version "
-            f"{installed_version!r}. Set docker_image to a versioned official "
-            "vLLM tag, use an image with vLLM installed, use a TraceLens-ready "
-            "image, or set "
-            "auto_patch_runtime=false."
-        )
-
-    supported = available_tracelens_vllm_patch_versions(tracelens_repo)
-    supported_text = ", ".join(supported) if supported else "none found"
-    return (
-        "TraceLens auto_patch_runtime cannot find matching TraceLens support "
-        f"for vLLM {inferred} from image {base_image!r}. Available vLLM patch "
-        f"versions in {tracelens_repo}: {supported_text}. Update TraceLens, "
-        "use a TraceLens-ready image, or set auto_patch_runtime=false."
-    )
-
-
-def _sglang_patch_error(
-    base_image: str,
-    tracelens_repo: Path,
-    installed_version: Optional[str] = None,
-) -> str:
-    inferred = infer_sglang_patch_version(
-        base_image,
-        installed_version=installed_version,
-    )
-    if inferred is None:
-        return (
-            "TraceLens auto_patch_runtime cannot infer an SGLang version from "
-            f"image {base_image!r} or installed package version "
-            f"{installed_version!r}. Set docker_image to a versioned official "
-            "SGLang tag, use an image with SGLang installed, use a "
-            "TraceLens-ready image, or set "
-            "auto_patch_runtime=false."
-        )
-
-    supported = available_tracelens_sglang_patch_versions(tracelens_repo)
-    supported_text = ", ".join(supported) if supported else "none found"
-    return (
-        "TraceLens auto_patch_runtime cannot find matching TraceLens support "
-        f"for SGLang {inferred} from image {base_image!r}. Available SGLang "
-        f"patch versions in {tracelens_repo}: {supported_text}. Update "
-        "TraceLens, use a TraceLens-ready image, or set "
-        "auto_patch_runtime=false."
-    )
-
-
-def runner_type_to_gpu_type(runner_type: str) -> str:
-    """Map Magpie/InferenceX runner type to TraceLens build script gpu type."""
-    normalized = (runner_type or "").lower()
-    if normalized.startswith("mi300"):
-        return "mi300"
-    if normalized.startswith("mi350"):
-        return "mi350"
-    if normalized.startswith("mi355"):
-        return "mi355"
-    raise ValueError(
-        "TraceLens runtime auto patch currently supports AMD MI300/MI350/MI355 "
-        f"runners, got runner_type={runner_type!r}"
-    )
+def _tree_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(str(path.relative_to(root)).encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def _tracelens_cache_path() -> Path:
@@ -302,126 +133,113 @@ def _tracelens_cache_path() -> Path:
     return cache_root / "magpie" / "TraceLens"
 
 
-def _is_tracelens_source_checkout(path: Path) -> bool:
-    return (path / TRACELENS_INFERENCE_WORKFLOW).is_dir()
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _clone_tracelens_main(cache_path: Path) -> Path:
+def _cached_ref(ref: str) -> str:
+    return "refs/magpie/" + hashlib.sha256(ref.encode()).hexdigest()[:16]
+
+
+def _fetch_commit(cache_path: Path, ref: str) -> str:
+    """Fetch ``ref`` into the cached clone; offline, reuse its last fetched commit."""
     repo_url = os.environ.get("TRACELENS_REPO_URL", TRACELENS_REPO_URL)
-    cache_path = cache_path.expanduser()
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if cache_path.exists():
-        raise RuntimeError(
-            f"TraceLens cache path exists but is not a valid checkout: {cache_path}. "
-            "Remove or rename it, or set profiler.tracelens.tracelens_repo_path."
-        )
-
-    logger.info(
-        "No TraceLens source checkout found; cloning %s branch %s to %s",
-        repo_url,
-        TRACELENS_REPO_BRANCH,
-        cache_path,
-    )
-    try:
-        with tempfile.TemporaryDirectory(
-            prefix=".tracelens-clone-",
-            dir=cache_path.parent,
-        ) as temp_dir:
-            checkout = Path(temp_dir) / "TraceLens"
-            result = subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    TRACELENS_REPO_BRANCH,
-                    repo_url,
-                    str(checkout),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=TRACELENS_CLONE_TIMEOUT_SECONDS,
-                check=False,
+    if not (cache_path / ".git").exists():
+        if cache_path.exists() and any(cache_path.iterdir()):
+            raise RuntimeError(
+                f"TraceLens cache path exists but is not a git checkout: {cache_path}. "
+                "Remove it, or set profiler.tracelens.tracelens_repo_path."
             )
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout or "").strip()
-                raise RuntimeError(
-                    "Failed to clone TraceLens main for runtime auto patching "
-                    f"from {repo_url}: {detail or 'git clone failed'}"
-                )
-            if not _is_tracelens_source_checkout(checkout):
-                raise RuntimeError(
-                    "Cloned TraceLens main does not contain "
-                    f"{TRACELENS_INFERENCE_WORKFLOW}: {repo_url}"
-                )
-
-            try:
-                checkout.rename(cache_path)
-            except FileExistsError:
-                # Another Magpie process may have completed the same clone.
-                if not _is_tracelens_source_checkout(cache_path):
-                    raise
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            "Cannot clone TraceLens because git is not installed or not on PATH."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            "Timed out cloning TraceLens main after "
-            f"{TRACELENS_CLONE_TIMEOUT_SECONDS} seconds from {repo_url}."
-        ) from exc
-
-    return cache_path.resolve()
+        cache_path.mkdir(parents=True, exist_ok=True)
+        _git(cache_path, "init", "--quiet")
+        _git(cache_path, "remote", "add", "origin", repo_url)
+    logger.info("Fetching TraceLens %s from %s", ref, repo_url)
+    try:
+        _git(cache_path, "fetch", "--quiet", "--depth", "1", "origin", ref)
+    except RuntimeError as exc:
+        cached = _git(
+            cache_path,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            _cached_ref(ref) + "^{commit}",
+            check=False,
+        )
+        if cached:
+            logger.warning(
+                "Using the cached TraceLens %s (%s): %s", ref, cached[:12], exc
+            )
+            return cached
+        raise RuntimeError(f"Cannot fetch TraceLens {ref!r}: {exc}") from exc
+    commit = _git(cache_path, "rev-parse", "FETCH_HEAD^{commit}")
+    _git(cache_path, "update-ref", _cached_ref(ref), commit)
+    return commit
 
 
-def resolve_tracelens_repo_path(configured_path: Optional[str] = None) -> Path:
-    """Find TraceLens workflows, cloning main when no path was specified."""
-    configured_candidates = []
-    if configured_path:
-        configured_candidates.append(Path(configured_path).expanduser())
+def _commit_checkout(cache_path: Path, commit: str) -> Path:
+    """A worktree of ``commit`` that nothing ever checks anything else out into."""
+    path = cache_path.parent / f"{cache_path.name}-commits" / commit
+    if not path.is_dir():
+        partial = path.with_name(commit + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        _git(cache_path, "worktree", "prune")
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        _git(cache_path, "worktree", "add", "--quiet", "--detach", str(partial), commit)
+        _git(cache_path, "worktree", "move", str(partial), str(path))
+    return path.resolve()
 
+
+def resolve_tracelens_checkout(
+    configured_path: Optional[str] = None,
+    ref: str = "main",
+) -> TraceLensCheckout:
+    """An explicit or $TRACELENS_REPO_PATH checkout, else a cached clone at ``ref``."""
+    candidates = [Path(configured_path).expanduser()] if configured_path else []
     for env_key in ("TRACELENS_REPO_PATH", "TRACELENS_PATH"):
-        env_value = os.environ.get(env_key)
-        if env_value:
-            configured_candidates.append(Path(env_value).expanduser())
-
-    for candidate in configured_candidates:
-        if _is_tracelens_source_checkout(candidate):
-            return candidate.resolve()
-
-    if configured_candidates:
-        configured = ", ".join(str(path) for path in configured_candidates)
+        if os.environ.get(env_key):
+            candidates.append(Path(os.environ[env_key]).expanduser())
+    for candidate in candidates:
+        if _has_tool(candidate):
+            path = candidate.resolve()
+            return TraceLensCheckout(path, _checkout_identity(path), "configured")
+    if candidates:
+        configured = ", ".join(str(path) for path in candidates)
         raise RuntimeError(
-            "TraceLens auto_patch_runtime requires a source checkout with "
-            "examples/custom_workflows/inference_analysis. The configured "
-            f"TraceLens path is invalid: {configured}. Correct it, or unset it "
-            "to let Magpie clone TraceLens main."
+            f"The configured TraceLens checkout has no {TOOL_DIR_NAME}/: {configured}. "
+            "Use a TraceLens checkout that includes the tool, or unset it to let "
+            "Magpie clone profiler.tracelens.tracelens_ref."
         )
 
     cache_path = _tracelens_cache_path()
-    if _is_tracelens_source_checkout(cache_path):
-        return cache_path.resolve()
-    return _clone_tracelens_main(cache_path)
+    key = (str(cache_path), ref)
+    if key in _SYNCED and _has_tool(_SYNCED[key].path):
+        return _SYNCED[key]
+    with _locked(cache_path):
+        commit = _fetch_commit(cache_path, ref)
+        path = _commit_checkout(cache_path, commit)
+    if not _has_tool(path):
+        raise RuntimeError(
+            f"TraceLens {ref!r} has no {TOOL_DIR_NAME}/. Set "
+            "profiler.tracelens.tracelens_ref to a TraceLens branch or commit "
+            "that includes it, or set tracelens_repo_path."
+        )
+    _SYNCED[key] = TraceLensCheckout(path, commit, f"cache@{ref}")
+    return _SYNCED[key]
 
 
-def derive_tracelens_image_tag(
-    framework: str,
-    base_image: str,
-    runner_type: str,
-    patch_version: str,
-) -> str:
-    """Create a deterministic local Docker tag for a derived runtime image."""
-    digest = hashlib.sha256(base_image.encode("utf-8")).hexdigest()[:10]
-    safe_base = re.sub(r"[^a-z0-9_.-]+", "-", base_image.lower()).strip(".-")
-    safe_base = safe_base[:72].strip(".-") or framework
-    safe_runner = re.sub(r"[^a-z0-9_.-]+", "-", runner_type.lower()).strip(".-")
-    safe_version = patch_version.replace(".", "_")
-    return (
-        f"magpie-tracelens-{framework}:"
-        f"{safe_version}-{safe_runner}-{digest}-{safe_base}"
-    )
+def derive_tracelens_image_tag(framework: str, base_image_id: str, tracelens_commit: str) -> str:
+    """Tag a derived image by what it is built from, not by framework version."""
+    digest = hashlib.sha256(
+        "\n".join((framework, base_image_id, tracelens_commit)).encode()
+    ).hexdigest()[:16]
+    return f"magpie-tracelens-{framework}:{digest}"
 
 
 def inspect_tracelens_extension_wheel(wheel_path: Path) -> Dict[str, str]:
@@ -522,7 +340,7 @@ RUN python3 -m pip install --no-cache-dir --no-deps /tmp/{staged_name} \\
     && rm -f /tmp/{staged_name}
 ENV TL_EXTENSION={module}
 LABEL org.opencontainers.image.tracelens-extension.module={module}
-LABEL org.opencontainers.image.tracelens-extension.sha256={wheel_sha256}
+LABEL {EXTENSION_SHA256_LABEL}={wheel_sha256}
 RUN python3 -c "import importlib; importlib.import_module('{module}')" \\
     && TL_EXTENSION={module} python3 -c "{arch_check}"
 WORKDIR /workspace
@@ -570,127 +388,161 @@ def docker_image_exists(image_tag: str) -> bool:
     return proc.returncode == 0
 
 
-def _run_python_in_image(
-    image_tag: str,
-    script: str,
-    *args: str,
-) -> Optional["subprocess.CompletedProcess[str]"]:
-    """Run a short Python snippet inside a Docker image."""
-    try:
-        return subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--entrypoint",
-                "python3",
-                image_tag,
-                "-c",
-                script,
-                *args,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+def docker_image_id(image: str) -> str:
+    """The local image ID, pulling the image first when it is not present."""
+
+    def inspect() -> Optional[str]:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+            capture_output=True,
             text=True,
-            timeout=120,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("Docker probe failed for image %s: %s", image_tag, exc)
-        return None
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    image_id = inspect()
+    if image_id:
+        return image_id
+    logger.info("Pulling %s", image)
+    pulled = subprocess.run(["docker", "pull", image], capture_output=True, text=True)
+    image_id = inspect()
+    if not image_id:
+        detail = (pulled.stderr or pulled.stdout or "").strip()[-2000:]
+        raise RuntimeError(f"Docker image {image!r} is not available: {detail}")
+    return image_id
 
 
-def docker_image_probe(image_tag: str, script: str) -> bool:
-    """Return whether a probe snippet printed True inside the Docker image."""
-    proc = _run_python_in_image(image_tag, script)
-    if proc is None or proc.returncode != 0:
-        return False
-    return (proc.stdout or "").strip().splitlines()[-1:] == ["True"]
-
-
-def docker_image_package_version(image_tag: str, package_name: str) -> Optional[str]:
-    """Read an installed Python package version from a Docker image."""
-    proc = _run_python_in_image(image_tag, PACKAGE_VERSION_SCRIPT, package_name)
-    if proc is None:
-        return None
-
-    if proc.returncode == 0:
-        version = (proc.stdout or "").strip().splitlines()
-        if version:
-            return version[-1].strip()
-
-    logger.warning(
-        "Could not read %s package version from Docker image %s: %s",
-        package_name,
-        image_tag,
-        (proc.stderr or proc.stdout or "").strip()[-1000:],
+def docker_image_labels(image: str) -> Dict[str, str]:
+    proc = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image],
+        capture_output=True,
+        text=True,
     )
-    return None
+    try:
+        labels = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except ValueError:
+        labels = None
+    return labels if isinstance(labels, dict) else {}
 
 
-def _build_command(
-    config: BenchmarkConfig,
+def read_image_receipt(image: str) -> Optional[Dict[str, Any]]:
+    try:
+        proc = subprocess.run(
+            ["docker", "run", "--rm", "--network", "none", "--entrypoint", "cat"]
+            + [image, IMAGE_RECEIPT],
+            capture_output=True,
+            text=True,
+            timeout=TRACELENS_GIT_TIMEOUT_SECONDS,
+        )
+        receipt = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
+        receipt = None
+    return receipt if isinstance(receipt, dict) else None
+
+
+def _runtime_labels(framework: str, base_image_id: str, commit: str) -> Dict[str, str]:
+    return {
+        f"{TRACELENS_LABEL}.commit": commit,
+        f"{TRACELENS_LABEL}.framework": framework,
+        f"{TRACELENS_LABEL}.base-image-id": base_image_id,
+    }
+
+
+def _reusable_image(image: str, labels: Dict[str, str], result: Dict[str, Any]) -> bool:
+    """True when ``image`` exists, carries ``labels`` and has a usable receipt."""
+    if not docker_image_exists(image):
+        return False
+    actual = docker_image_labels(image)
+    stale = next(
+        (
+            f"{image} has {name}={actual.get(name)!r}, expected {value!r}"
+            for name, value in labels.items()
+            if actual.get(name) != value
+        ),
+        None,
+    )
+    if stale is None:
+        receipt = read_image_receipt(image) or {}
+        if receipt.get("kind") != "tracelens_patch.receipt":
+            stale = f"{image} has no TraceLens receipt at {IMAGE_RECEIPT}"
+        else:
+            available = receipt.get("available")
+            try:
+                tracelens_layer.select(
+                    receipt, available if isinstance(available, dict) else ()
+                )
+            except tracelens_layer.TraceLensToolError as exc:
+                stale = f"{image} has an unusable TraceLens receipt: {exc}"
+    if stale is None:
+        return True
+    logger.warning("Rebuilding a stale TraceLens image: %s", stale)
+    result.setdefault("stale_images", []).append(stale)
+    return False
+
+
+def _build_runtime_image(
+    framework: str,
     base_image: str,
-    runner_type: str,
+    base_image_id: str,
     derived_image: str,
-    tracelens_repo: Path,
-    patch_version: str,
+    checkout: TraceLensCheckout,
 ) -> list[str]:
-    workflow_dir = tracelens_repo / TRACELENS_INFERENCE_WORKFLOW
-    if config.framework == "sglang":
-        return [
-            "bash",
-            str(workflow_dir / "build_docker_sglang.sh"),
-            str(tracelens_repo),
-            "--sglang-version",
-            patch_version,
-            "--gpu-type",
-            runner_type_to_gpu_type(runner_type),
-            "--base-image",
-            base_image,
-            "-t",
-            derived_image,
-        ]
-
-    if config.framework == "vllm":
-        return [
-            "bash",
-            str(workflow_dir / "build_docker_vllm.sh"),
-            patch_version,
-            str(tracelens_repo),
-            "--base-image",
-            base_image,
-            "-t",
-            derived_image,
-        ]
-
-    raise RuntimeError(f"Unsupported TraceLens runtime framework: {config.framework}")
+    cmd = [
+        "docker",
+        "build",
+        "-f",
+        "-",
+        "--build-arg",
+        f"BASE_IMAGE={base_image}",
+        "--build-arg",
+        f"FRAMEWORK={framework}",
+        "--build-arg",
+        f"TRACELENS_COMMIT={checkout.commit}",
+        "--build-arg",
+        f"BASE_IMAGE_ID={base_image_id}",
+        "-t",
+        derived_image,
+        str(checkout.path),
+    ]
+    logger.info(
+        "Building TraceLens-ready %s image from %s as %s (TraceLens %s)",
+        framework,
+        base_image,
+        derived_image,
+        checkout.commit[:12],
+    )
+    proc = subprocess.run(
+        cmd,
+        input=TRACELENS_RUNTIME_DOCKERFILE,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if proc.returncode != 0:
+        tail = (proc.stdout or "")[-4000:]
+        raise RuntimeError(
+            "TraceLens runtime image build failed with exit code "
+            f"{proc.returncode}. Command: {' '.join(cmd)}\n{tail}"
+        )
+    return cmd
 
 
 def prepare_tracelens_runtime_image(
     config: BenchmarkConfig,
     base_image: str,
-    runner_type: str,
 ) -> Dict[str, Any]:
-    """
-    Ensure the Docker runtime image is TraceLens-ready when requested.
-
-    Returns a serializable metadata dict. The caller should use the returned
-    ``image`` value for the benchmark Docker run.
-    """
+    """Ensure the Docker runtime image is TraceLens-ready when requested."""
     tl_config = config.profiler.tracelens
     result: Dict[str, Any] = {
         "enabled": bool(
             tl_config.enabled and (tl_config.is_inference_mode or config.is_agentx)
         ),
-        "auto_patch_runtime": tl_config.auto_patch_runtime,
+        "auto_patch_runtime": tl_config.patches(config.run_mode),
         "framework": config.framework,
         "base_image": base_image,
         "image": base_image,
         "built": False,
         "skipped": True,
     }
-    extension: Optional[Dict[str, str]] = None
-    extension_requested = bool(tl_config.extension_wheel_path)
 
     if not result["enabled"]:
         result["reason"] = "TraceLens runtime preparation is not enabled"
@@ -702,15 +554,16 @@ def prepare_tracelens_runtime_image(
         )
         return result
 
-    base_is_ready = is_tracelens_ready_runtime_image(config.framework, base_image)
-    if base_is_ready and not extension_requested:
-        result["reason"] = "image already appears TraceLens-ready"
-        return result
-
-    if not tl_config.auto_patch_runtime:
+    if not tl_config.patches(config.run_mode):
         result["reason"] = "auto_patch_runtime=false"
         return result
 
+    checkout = resolve_tracelens_checkout(
+        tl_config.tracelens_repo_path, tl_config.tracelens_ref
+    )
+    result.update(checkout.to_dict())
+
+    extension: Optional[Dict[str, str]] = None
     if tl_config.extension_wheel_path:
         extension = inspect_tracelens_extension_wheel(
             Path(tl_config.extension_wheel_path)
@@ -722,153 +575,47 @@ def prepare_tracelens_runtime_image(
                 "extension_module": extension["module"],
             }
         )
-
-    if extension:
-        current_extensions = str(config.envs.get("TL_EXTENSION", "") or "").strip()
-        modules = [item for item in current_extensions.split(":") if item]
+        modules = [
+            item
+            for item in str(config.envs.get("TL_EXTENSION", "") or "").split(":")
+            if item
+        ]
         if extension["module"] not in modules:
             modules.append(extension["module"])
         config.envs["TL_EXTENSION"] = ":".join(modules)
 
-    public_image = base_image
-    patch_version: Optional[str] = None
-    installed_version: Optional[str] = None
-    tracelens_repo: Optional[Path] = None
-    needs_tracelens_overlay = False
-    no_build_reason = "derived image already exists"
-
-    if not base_is_ready:
-        tracelens_repo = resolve_tracelens_repo_path(tl_config.tracelens_repo_path)
-        package_name = FRAMEWORK_PACKAGE_NAMES.get(config.framework)
-        installed_version = (
-            docker_image_package_version(base_image, package_name)
-            if package_name
-            else None
-        )
-        if installed_version:
-            result["runtime_package_version"] = installed_version
-
-        if config.framework == "sglang":
-            patch_version = infer_sglang_patch_version(
-                base_image,
-                tracelens_repo,
-                installed_version=installed_version,
-            )
-            if patch_version is None:
-                raise RuntimeError(
-                    _sglang_patch_error(base_image, tracelens_repo, installed_version)
-                )
-        elif config.framework == "vllm":
-            if not vllm_profiler_options_are_upstream(base_image, installed_version):
-                patch_version = infer_vllm_patch_version(
-                    base_image,
-                    tracelens_repo,
-                    installed_version=installed_version,
-                )
-                if patch_version is None:
-                    raise RuntimeError(
-                        _vllm_patch_error(base_image, tracelens_repo, installed_version)
-                    )
-        elif config.framework == "atom":
-            result["atom_detailed_annotation"] = docker_image_probe(
-                base_image,
-                ATOM_DETAILED_ANNOTATION_SCRIPT,
-            )
-        else:
-            patch_version = "unknown"
-
-        # Runtimes whose profiler options are already upstream skip the
-        # framework patch but still need the TraceLens CLI for postprocess.
-        needs_tracelens_overlay = patch_version is None and not docker_image_probe(
-            base_image,
-            TRACELENS_IMPORT_SCRIPT,
-        )
-        result["framework_patch_required"] = patch_version is not None
-        if patch_version is None and not needs_tracelens_overlay:
-            no_build_reason = "no framework patch needed; image already has TraceLens"
-
-        if patch_version is not None or needs_tracelens_overlay:
-            public_image = derive_tracelens_image_tag(
-                framework=config.framework,
-                base_image=base_image,
-                runner_type=runner_type,
-                patch_version=patch_version or TRACELENS_ONLY_PATCH_VERSION,
-            )
-            if not extension and tl_config.runtime_patch_image_tag:
-                public_image = tl_config.runtime_patch_image_tag
-
+    base_image_id = docker_image_id(base_image)
+    result["base_image_id"] = base_image_id
+    public_image = derive_tracelens_image_tag(
+        config.framework, base_image_id, checkout.commit
+    )
+    if not extension and tl_config.runtime_patch_image_tag:
+        public_image = tl_config.runtime_patch_image_tag
     derived_image = public_image
     if extension:
-        derived_image = (
-            tl_config.runtime_patch_image_tag
-            or derive_tracelens_extension_image_tag(
-                public_image,
-                extension["sha256"],
-            )
+        derived_image = tl_config.runtime_patch_image_tag or (
+            derive_tracelens_extension_image_tag(public_image, extension["sha256"])
         )
+    result.update({"image": derived_image, "public_runtime_image": public_image})
 
-    result.update(
-        {
-            "image": derived_image,
-            "public_runtime_image": public_image,
-        }
-    )
-    if tracelens_repo is not None:
-        result["tracelens_repo_path"] = str(tracelens_repo)
-    if patch_version is not None:
-        result["patch_version"] = patch_version
-        result["patch_version_source"] = (
-            "package" if installed_version else "image"
-        )
-
-    if docker_image_exists(derived_image) and not tl_config.runtime_patch_force_rebuild:
-        result["reason"] = no_build_reason
+    labels = _runtime_labels(config.framework, base_image_id, checkout.commit)
+    derived_labels = dict(labels)
+    if extension:
+        derived_labels[EXTENSION_SHA256_LABEL] = extension["sha256"]
+    force = tl_config.runtime_patch_force_rebuild
+    if not force and _reusable_image(derived_image, derived_labels, result):
+        result["reason"] = "derived image already exists"
         return result
 
     public_built = False
     if (
-        public_image != base_image
-        and (
-            tl_config.runtime_patch_force_rebuild
-            or not docker_image_exists(public_image)
-        )
+        force
+        or public_image == derived_image
+        or not _reusable_image(public_image, labels, result)
     ):
-        assert tracelens_repo is not None
-        build_input: Optional[str] = None
-        if patch_version is None:
-            # "-f -" reads the generated Dockerfile from stdin.
-            cmd = ["docker", "build", "-f", "-", "-t", public_image, str(tracelens_repo)]
-            build_input = TRACELENS_OVERLAY_DOCKERFILE.format(base_image=base_image)
-        else:
-            cmd = _build_command(
-                config=config,
-                base_image=base_image,
-                runner_type=runner_type,
-                derived_image=public_image,
-                tracelens_repo=tracelens_repo,
-                patch_version=patch_version,
-            )
-        result["command"] = cmd
-        logger.info(
-            "Building TraceLens-ready %s image from %s as %s",
-            config.framework,
-            base_image,
-            public_image,
+        result["command"] = _build_runtime_image(
+            config.framework, base_image, base_image_id, public_image, checkout
         )
-        proc = subprocess.run(
-            cmd,
-            input=build_input,
-            cwd=str(tracelens_repo),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        if proc.returncode != 0:
-            tail = (proc.stdout or "")[-4000:]
-            raise RuntimeError(
-                "TraceLens runtime image build failed with exit code "
-                f"{proc.returncode}. Command: {' '.join(cmd)}\n{tail}"
-            )
         public_built = True
 
     extension_built = False
@@ -897,28 +644,19 @@ def prepare_tracelens_runtime_image(
         result["reason"] = "derived image and extension built"
     elif extension_built:
         result["reason"] = "extension image built"
-    elif public_built:
-        result["reason"] = "derived image built"
     else:
-        result["reason"] = no_build_reason
+        result["reason"] = "derived image built"
     return result
 
 
 __all__ = [
-    "ATOM_DETAILED_ANNOTATION_SCRIPT",
-    "available_tracelens_sglang_patch_versions",
-    "available_tracelens_vllm_patch_versions",
+    "TRACELENS_RUNTIME_DOCKERFILE",
+    "TraceLensCheckout",
     "derive_tracelens_extension_image_tag",
     "derive_tracelens_image_tag",
-    "docker_image_probe",
-    "docker_image_package_version",
     "docker_image_exists",
-    "infer_sglang_patch_version",
-    "infer_vllm_patch_version",
+    "docker_image_id",
     "inspect_tracelens_extension_wheel",
-    "is_tracelens_ready_runtime_image",
     "prepare_tracelens_runtime_image",
-    "resolve_tracelens_repo_path",
-    "runner_type_to_gpu_type",
-    "vllm_profiler_options_are_upstream",
+    "resolve_tracelens_checkout",
 ]

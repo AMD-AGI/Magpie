@@ -48,3 +48,43 @@ else
       --stage-to "${EVAL_RESULT_DIR:?}" --framework lm-eval
   }
 fi
+
+# Server-only environment. The MAGPIE_SERVER_ENV_ and MAGPIE_SERVER_UNSET_
+# prefixes are reserved for it:
+#   MAGPIE_SERVER_ENV_<NAME>=<value>  the server gets NAME=<value>
+#   MAGPIE_SERVER_UNSET_<NAME>=1      the server does not inherit NAME
+# A variable named by both is set. Start the server with
+#   env "${MAGPIE_SERVER_ENV[@]}" <server command>
+# and never add a second env prefix: it would replace values such as PYTHONPATH
+# rather than add to them. To add entries, set more MAGPIE_SERVER_ENV_<NAME>
+# variables, or call magpie_server_env_prepend for path lists, then call
+# magpie_server_env before starting the server.
+magpie_server_env() {
+  local name
+  MAGPIE_SERVER_ENV=()
+  for name in ${!MAGPIE_SERVER_UNSET_@}; do
+    MAGPIE_SERVER_ENV+=(-u "${name#MAGPIE_SERVER_UNSET_}")
+  done
+  for name in ${!MAGPIE_SERVER_ENV_@}; do
+    MAGPIE_SERVER_ENV+=("${name#MAGPIE_SERVER_ENV_}=${!name}")
+  done
+}
+
+# magpie_server_env_prepend NAME VALUE: put VALUE in front of the server's
+# colon-separated NAME (Magpie's value if it set one, else the inherited one).
+magpie_server_env_prepend() {
+  local name="$1" value="$2" variable="MAGPIE_SERVER_ENV_$1" current
+  if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || -z "$value" ]]; then
+    echo "ERROR: usage: magpie_server_env_prepend NAME VALUE" >&2
+    return 2
+  fi
+  if [[ -v "$variable" ]]; then
+    current="${!variable}"
+  elif [[ ! -v "MAGPIE_SERVER_UNSET_$name" ]]; then
+    current="${!name-}"
+  fi
+  printf -v "$variable" '%s' "$value${current:+:$current}"
+  magpie_server_env
+}
+
+magpie_server_env
