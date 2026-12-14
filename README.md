@@ -10,6 +10,7 @@ A lightweight, general-purpose framework for evaluating GPU kernel correctness a
 - **Hardware Control**: Hardware-aware kernel evaluation under controlled execution settings
 - **Auto GPU Selection**: Benchmark mode picks idle GPU(s) before launching (AMD + NVIDIA)
 - **Trace Analysis**: TraceLens integration with per-stage roofline summaries for benchmark traces
+- **[ProfileLens kernel reports](docs/how-to/benchmarking/profilelens.md)** rank kernels by GPU time and show GPU HW counters, compute utilization, and memory bandwidth for vLLM and SGLang workloads.
 - **MCP Server**: Model Context Protocol integration for AI agents
 - **Structured Reports**: JSON output for pipeline integration
 
@@ -93,6 +94,10 @@ Key categories:
 - `benchmark`: InferenceX path, image mapping, default profiler flags.
 - `logging`: log levels and optional file output.
 
+For local benchmarks, set `benchmark.profiler.profilelens.enabled` to `true` in
+your [benchmark YAML](examples/benchmarks/benchmark_vllm_profilelens.yaml) to
+generate a [ProfileLens kernel report](docs/how-to/benchmarking/profilelens.md).
+
 ### Kernel Config
 
 See [`Magpie/kernel_config.yaml.example`](./Magpie/kernel_config.yaml.example) for full examples.
@@ -108,6 +113,7 @@ Example configs live in `examples/`:
 | Compare | `examples/ck_grouped_gemm_compare.yaml` | Multi-kernel comparison |
 | Benchmark | `examples/benchmarks/benchmark_vllm_dsr1.yaml` | vLLM (DeepSeek-R1-style) |
 | Benchmark | `examples/benchmarks/benchmark_vllm_tracelens.yaml` | vLLM + TraceLens |
+| Benchmark | [benchmark_vllm_profilelens.yaml](examples/benchmarks/benchmark_vllm_profilelens.yaml) | vLLM + [ProfileLens kernel report](docs/how-to/benchmarking/profilelens.md) |
 | Benchmark | `examples/benchmarks/benchmark_vllm_kimi_k2.yaml` | vLLM + gap analysis example |
 | Benchmark | `examples/benchmarks/benchmark_sglang_dsr1.yaml` | SGLang benchmark |
 | Benchmark | `examples/benchmarks/benchmark_atom_dsr1.yaml` | Atom benchmark (single-node v1) |

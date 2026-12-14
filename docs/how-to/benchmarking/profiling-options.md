@@ -1,13 +1,18 @@
 ---
 myst:
     html_meta:
-        "description": "Configure Magpie's profiling backends for benchmark mode: torch profiler for trace capture, TraceLens for inference analysis, and gap analysis for kernel bottleneck reporting."
-        "keywords": "Magpie, profiling, torch profiler, TraceLens, gap analysis, benchmark, ROCm, vLLM, SGLang, kernel bottleneck"
+        "description": "Configure Torch traces, TraceLens inference analysis, ProfileLens GPU HW counters, and gap analysis for Magpie benchmarks."
+        "keywords": "Magpie, profiling, torch profiler, TraceLens, ProfileLens, gap analysis, benchmark, ROCm, vLLM, SGLang, kernel bottleneck"
 ---
 
 # Profiling options in Magpie's benchmark mode
 
-Magpie supports three profiling backends that can be enabled independently and combined in a single benchmark run: the torch profiler captures per-rank JSON traces, TraceLens runs inference-aware analysis on those traces to produce prefill/decode performance reports, and gap analysis aggregates kernel durations from the traces to identify the operations that dominate runtime. Each backend is configured under the `profiler:` key in your benchmark YAML and writes its output to a dedicated subdirectory in the benchmark workspace. Enable only the backends you need — torch profiler is a prerequisite for both TraceLens and gap analysis, but TraceLens and gap analysis are independent of each other.
+Choose the profiling tools for your benchmark.
+
+- **Torch profiler** records a trace for each rank.
+- **TraceLens** analyzes traces by inference stage, including prefill and decode.
+- **[ProfileLens](profilelens.md)** collects GPU HW counters for the top kernels. Use its default Perfetto ranking or enable TraceLens for ranking.
+- **Gap analysis** highlights operations that dominate kernel time.
 
 ```{note}
 Profiling is an optional feature of Magpie's benchmark mode. For a full overview

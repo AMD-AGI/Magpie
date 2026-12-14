@@ -5,6 +5,31 @@
 # existing legacy benchmark calls retain their interpreter and PATH.
 ###############################################################################
 
+# Use the host's temporary and result directories for profiled runs.
+if [[ "${MAGPIE_OBSERVED_HOST_RUN:-}" == "1" ]]; then
+  mktemp() {
+    local -a args=()
+    local arg
+    for arg in "$@"; do
+      if [[ -n "${TMPDIR:-}" && "$arg" == /tmp/* && "$arg" != "${TMPDIR%/}/"* ]]; then
+        arg="${TMPDIR%/}/${arg#/tmp/}"
+      fi
+      args+=("$arg")
+    done
+    command mktemp "${args[@]}"
+  }
+
+  magpie_relocate_profile_relay() {
+    declare -F move_profile_trace_for_relay >/dev/null || return 0
+    [[ -n "${RESULT_DIR:-}" && "${RESULT_DIR%/}" != "/workspace" ]] || return 0
+    local body
+    body="$(declare -f move_profile_trace_for_relay)" || return 0
+    [[ "$body" == *'"/workspace'* ]] || return 0
+    eval "$(sed 's#"/workspace#"${RESULT_DIR%/}#g' <<<"$body")"
+  }
+  magpie_relocate_profile_relay
+fi
+
 magpie_inferencex_project_root() {
   local requested="${MAGPIE_INFERENCEX_ROOT:-$(pwd)}" candidate found=""
   for candidate in "$requested" "$requested/inferencex-e2e"; do
@@ -129,7 +154,73 @@ packages = {d.metadata['Name']:d.version for d in importlib.metadata.distributio
 PYRUNTIME
 }
 
+# Open and close the profiler window around a custom client command.
+magpie_profile_window() {
+  # SGLang may close a step-limited window before the stop request.
+  python3 - "$1" <<'PY'
+import json, os, sys, urllib.error, urllib.request
+action = sys.argv[1]
+body = (os.environ.get("MAGPIE_START_WINDOW_BODY") or "{}") if action == "start" else "{}"
+headers = {"Content-Type": "application/json"}
+if os.environ.get("SGLANG_ADMIN_API_KEY"):
+    headers["Authorization"] = "Bearer " + os.environ["SGLANG_ADMIN_API_KEY"]
+request = urllib.request.Request(f"{os.environ['MAGPIE_BASE_URL']}/{action}_profile", json.dumps(json.loads(body)).encode(),
+                                 headers, method="POST")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(request, timeout=float(os.environ.get("MAGPIE_PROFILE_REQUEST_TIMEOUT", "3600"))) as response:
+        print(f"[magpie] {action}_profile: HTTP {response.status}", file=sys.stderr)
+except urllib.error.HTTPError as error:
+    print(f"[magpie] {action}_profile: HTTP {error.code}", file=sys.stderr)
+    if action == "start":
+        raise SystemExit(1)
+    print("[magpie] the profile window had already closed", file=sys.stderr)
+PY
+}
+
+magpie_run_client_command() {
+  local port="${PORT:-8888}" rc=0
+  while (( $# > 0 )); do
+    if [[ "$1" == "--port" && $# -gt 1 ]]; then port="$2"; fi
+    shift
+  done
+  export MAGPIE_BASE_URL="http://127.0.0.1:${port}"
+  export OPENAI_BASE_URL="${MAGPIE_BASE_URL}/v1"
+  export MAGPIE_MODEL="${MAGPIE_MODEL:-$MODEL}"
+  if [[ "${PROFILE:-}" == "1" ]]; then
+    magpie_profile_window start || return $?
+  fi
+  (
+    cd "${MAGPIE_CLIENT_CWD:-.}" || exit $?
+    if declare -F run_server_client >/dev/null; then
+      run_server_client bash -c "$MAGPIE_CLIENT_COMMAND"
+    else
+      bash -c "$MAGPIE_CLIENT_COMMAND"
+    fi
+  ) || rc=$?
+  if [[ "${PROFILE:-}" == "1" ]]; then
+    magpie_profile_window stop || { (( rc )) || rc=1; }
+  fi
+  return "$rc"
+}
+
 magpie_run_benchmark_serving() {
+  if [[ -n "${MAGPIE_COUNTER_DIR:-}" ]]; then
+    # A healthy endpoint can still belong to another run.
+    local deadline=$((SECONDS + 30))
+    until [[ -f "$MAGPIE_COUNTER_DIR/ready" ]]; do
+      if (( SECONDS >= deadline )) || ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        echo "Counter server did not confirm ownership of the endpoint" >&2
+        return 1
+      fi
+      sleep 0.1
+    done
+    printf 'roi\n' > "$MAGPIE_COUNTER_DIR/armed" || return 1
+  fi
+  if [[ -n "${MAGPIE_CLIENT_COMMAND:-}" ]]; then
+    magpie_run_client_command "$@"
+    return $?
+  fi
   local root
   root="$(magpie_inferencex_project_root)" || return $?
   if [[ ! -f "$root/infx/bench_serving/benchmark_serving.py" || ! -f "$root/pyproject.toml" ]]; then

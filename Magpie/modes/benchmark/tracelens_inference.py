@@ -24,6 +24,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -52,6 +54,10 @@ VLLM_PROFILER_CONFIG_OWNED = {
     "ignore_frontend",
     "torch_profiler_dump_cuda_time_total",
 }
+VLLM_WINDOW_FLAGS = {
+    "--profiler-config.max_iterations": "max_iterations",
+    "--profiler-config.delay_iterations": "delay_iterations",
+}
 SGLANG_PROFILE_REQUEST_OWNED = {
     "start_step",
     "num_steps",
@@ -61,6 +67,11 @@ SGLANG_PROFILE_REQUEST_OWNED = {
     "activities",
     "profile_prefix",
 }
+SGLANG_REQUEST_FIELD_OF_ENV = (
+    ("SGLANG_PROFILE_WITH_STACK", "with_stack"),
+    ("SGLANG_PROFILE_RECORD_SHAPES", "record_shapes"),
+)
+_FALSE_TEXT = ("false", "0", "no", "off")
 TRACELENS_PLATFORM_PROBE_SCRIPT = (
     "import sys; "
     "from TraceLens.Agent.Analysis.utils.arch_utils import list_platforms; "
@@ -202,6 +213,22 @@ def compute_steady_state_iters(
     return int(max_iters), max(0, delay_iters)
 
 
+ROI_LABEL = "roi"
+
+
+def roi_record(delay_iters: int | None, max_iters: int | None, *, configured: bool) -> dict[str, Any]:
+    """Describe the profiling window using iteration bounds or client start and stop calls."""
+    delay, steps = int(delay_iters or 0), int(max_iters or 0)
+    bounded = delay > 0 or steps > 0
+    return {
+        "label": ROI_LABEL,
+        "boundary": "iteration_bounds" if bounded else "profiler_start_stop",
+        "delay_steps": delay,
+        "steps": steps or None,
+        "source": "configured" if bounded or configured else "measured_load_after_warmup",
+    }
+
+
 def fit_window_to_run(
     max_iters: int,
     delay_iters: int,
@@ -255,6 +282,51 @@ def append_flag_value_args(
 
     addition = " ".join(appended)
     envs[key] = f"{current} {addition}".strip() if current else addition
+
+
+def profiler_flag_values(extra_args: Any) -> dict[str, str]:
+    """Read --profiler-config flags in either --flag value or --flag=value form."""
+    parts = str(extra_args or "").split()
+    found: dict[str, str] = {}
+    for index, part in enumerate(parts):
+        name, separator, attached = part.partition("=")
+        if name.startswith("--profiler-config."):
+            if separator:
+                found[name] = attached
+            elif index + 1 < len(parts):
+                found[name] = parts[index + 1]
+    return found
+
+
+def installed_tracelens(search_path: str | None = None) -> dict[str, Any]:
+    """Read TraceLens package metadata using the reporter's interpreter."""
+    from .launch_facts import _script_python
+
+    cli = shutil.which(CLI_INFERENCE_REPORT, path=search_path)
+    python = _script_python(cli) if cli else None
+    if not python:
+        return {"installed": False, "command": cli}
+    code = (
+        "import importlib.metadata as m, json\n"
+        "d = m.distribution('TraceLens')\n"
+        "u = json.loads(d.read_text('direct_url.json') or '{}')\n"
+        "print(json.dumps({'version': d.version, 'vcs_info': u.get('vcs_info'), 'dir_info': u.get('dir_info'),"
+        " 'archive_info': u.get('archive_info')}))"
+    )
+    try:
+        found = json.loads(subprocess.run(
+            [python, "-c", code], capture_output=True, text=True, timeout=120, check=False
+        ).stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        found = {}
+    vcs = found.get("vcs_info") or {}
+    archive = ((found.get("archive_info") or {}).get("hashes") or {}).get("sha256")
+    return {
+        "installed": bool(found), "command": cli, "python": python, "version": found.get("version"),
+        "commit": vcs.get("commit_id"), "requested_revision": vcs.get("requested_revision"),
+        **({"local_directory": True} if found.get("dir_info") is not None else {}),
+        **({"archive_sha256": archive} if archive else {}),
+    }
 
 
 def trace_arch_platform_from_runner(runner_type: Optional[str]) -> Optional[str]:
@@ -413,14 +485,25 @@ class TraceLensInferencePipeline:
         if self.tl_extension:
             envs["TL_EXTENSION"] = self.tl_extension
 
-        max_iters, delay_iters = compute_steady_state_iters(
-            envs.get("OSL", 512),
-            envs.get("CONC", 32),
-            envs.get("RANDOM_RANGE_RATIO", 1.0),
+        configured_window = self.config.framework == "vllm" and bool(
+            VLLM_WINDOW_FLAGS.keys() & profiler_flag_values(envs.get("EXTRA_VLLM_ARGS")).keys()
         )
+        max_iters: int | None = None
+        delay_iters: int | None = None
+        if self.config.profiler.profilelens.enabled:
+            # ProfileLens uses the full client window unless the caller supplies bounds.
+            if not configured_window:
+                logger.info("Profiling the measured load between the client's start and stop calls")
+        else:
+            max_iters, delay_iters = compute_steady_state_iters(
+                envs.get("OSL", 512),
+                envs.get("CONC", 32),
+                envs.get("RANDOM_RANGE_RATIO", 1.0),
+            )
+        # Preserve the usual prompt count even when PROFILE=1 shortens the run.
         if "NUM_PROMPTS" not in envs:
             envs["NUM_PROMPTS"] = str(int(float(envs.get("CONC", 32))) * 10)
-        if self.config.framework in ("vllm", "sglang"):
+        if max_iters is not None and self.config.framework in ("vllm", "sglang"):
             max_iters, delay_iters, window_warning = fit_window_to_run(
                 max_iters,
                 delay_iters,
@@ -447,23 +530,54 @@ class TraceLensInferencePipeline:
             )
 
             # ATOM ships its own runner and does not source InferenceX benchmark_lib.sh.
-            if self.config.framework != "atom":
+            if self.config.framework != "atom" and not self.config.client_command:
                 self._patch_benchmark_lib(result)
 
             if self.config.framework == "vllm":
+                # Zero bounds let the client start and stop profiling.
                 self._prepare_vllm_env(
-                    envs, max_iters, delay_iters, layer, result, workspace
+                    envs, max_iters or 0, delay_iters or 0, layer, result, workspace
                 )
+                # Caller-supplied bounds take precedence over appended defaults.
+                effective = profiler_flag_values(envs.get("EXTRA_VLLM_ARGS"))
+                result["server_profiler_flags"] = effective
+                for flag, key in VLLM_WINDOW_FLAGS.items():
+                    try:
+                        result[key] = int(effective[flag])
+                    except (KeyError, TypeError, ValueError):
+                        pass
             elif self.config.framework == "sglang":
-                self._patch_sglang_benchmark_serving(
-                    max_iters,
-                    delay_iters,
-                    result,
-                    tracelens_layer.profile_request(layer, SGLANG_PROFILE_REQUEST_OWNED),
-                )
+                profile_request = tracelens_layer.profile_request(layer, SGLANG_PROFILE_REQUEST_OWNED)
+                for name, field in SGLANG_REQUEST_FIELD_OF_ENV:
+                    # Preserve explicit capture opt-outs in the SGLang request.
+                    if field in profile_request and str(envs.get(name, "")).strip().lower() in _FALSE_TEXT:
+                        profile_request[field] = False
+                body = {
+                    **profile_request,
+                    # Omit step limits when the client controls the window.
+                    **({} if max_iters is None else {"start_step": delay_iters, "num_steps": max_iters}),
+                    "merge_profiles": False, "profile_by_stage": False,
+                }
+                if self.config.client_command:
+                    # Magpie sends this request on behalf of the custom client.
+                    envs["MAGPIE_START_WINDOW_BODY"] = json.dumps(body)
+                else:
+                    self._patch_sglang_benchmark_serving(max_iters, delay_iters, result, profile_request)
+                result["start_profile_body"] = body
+            if getattr(self, "_tracelens_tool", None):
+                result["tracelens_tool"] = self._tracelens_tool
         except Exception:
             self.restore()
             raise
+
+        result["roi"] = roi_record(
+            result.get("delay_iterations"), result.get("max_iterations"), configured=configured_window
+        )
+        result["roi_placed_by"] = (
+            "configuration" if configured_window
+            else "tracelens_steady_state" if max_iters is not None
+            else "client_profile_calls"
+        )
 
         result["env_updates"] = {
             key: envs.get(key)
@@ -481,9 +595,9 @@ class TraceLensInferencePipeline:
         patches = self.tl_config.patches(run_mode)
         requested = self.tl_config.requested_capabilities(run_mode)
         add_stock = self.tl_config.adds_stock_capabilities(run_mode)
-        if self.tl_config.builtin_stock(run_mode):
+        if self.tl_config.stock_only(run_mode):
             return self._stock_capabilities(workspace)
-        if not requested and not add_stock:
+        if (not requested and not add_stock) or not self.tl_config.enabled:
             summary = (
                 "TraceLens left the framework as installed: auto_patch_runtime is "
                 "off and capabilities is empty"
@@ -498,6 +612,7 @@ class TraceLensInferencePipeline:
                     self.tl_config.tracelens_repo_path, self.tl_config.tracelens_ref
                 ).tool
             )
+        self._tracelens_tool = str(tool)
         state = workspace / "tracelens"
         state.mkdir(parents=True, exist_ok=True)
 
@@ -590,7 +705,7 @@ class TraceLensInferencePipeline:
         )
         for item in tracelens["degraded"]:
             logger.warning("TraceLens capability unavailable: %s", item)
-        if self.tl_config.require_ready:
+        if self.tl_config.require_ready and self.tl_config.enabled:
             tracelens_layer.require_ready(tracelens, "TraceLens inference analysis")
         return tracelens
 
@@ -741,6 +856,51 @@ class TraceLensInferencePipeline:
 
         return results
 
+    def whole_roi_targets(
+        self,
+        traces: Mapping[int, Path],
+        *,
+        out_dir: Path,
+        top_k: int,
+        roi: Mapping[str, Any],
+        missing_ranks: Sequence[int] = (),
+    ) -> dict[str, Any]:
+        """Rank kernels across all ranks independently of the rank-zero phase reports."""
+        from . import tracelens_roi
+
+        path = out_dir / "targets.json"
+        try:
+            path.unlink(missing_ok=True)
+            if not traces:
+                raise ValueError("no rank has an original export")
+            installed = installed_tracelens()
+            if not installed.get("command"):
+                raise ValueError(f"{CLI_INFERENCE_REPORT} is not on PATH")
+            if not installed.get("python"):
+                raise ValueError(f"Cannot identify the interpreter of {installed['command']}")
+
+            root = out_dir / "tracelens_roi"
+            root.mkdir(parents=True, exist_ok=True)
+            env = self._subprocess_env()
+
+            def analyze_rank(rank: int) -> tracelens_roi.Rank:
+                return tracelens_roi.analyze_rank(
+                    rank, traces[rank], root, installed["python"], env,
+                    self.tl_config.cli_timeout_seconds,
+                )
+
+            # Each worker holds a full trace tree in memory.
+            with ThreadPoolExecutor(max_workers=min(4, len(traces))) as pool:
+                ranks = list(pool.map(analyze_rank, sorted(traces)))
+            targets = tracelens_roi.build_targets(
+                ranks, missing_ranks, top_k, roi, installed, out_dir
+            )
+            path.write_text(json.dumps(targets, indent=1) + "\n", encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            logger.warning("TraceLens whole-ROI analysis failed: %s", exc)
+            return {"status": "failed", "reason": str(exc)}
+        return {"status": "ok", "path": path, "targets": targets}
+
     def analyze_in_container(
         self,
         torch_trace_dir: Path,
@@ -875,6 +1035,9 @@ class TraceLensInferencePipeline:
 
         return results
 
+    def _patch_purpose(self, what: str) -> str:
+        return f"TraceLens {what}" if is_tracelens_inference_enabled(self.config) else "profiler window"
+
     def restore(self) -> Dict[str, Any]:
         """Restore files backed up during prepare()."""
         result = {"restored_files": [], "warnings": []}
@@ -882,14 +1045,18 @@ class TraceLensInferencePipeline:
             result["warnings"].append("restore_patches=false; leaving patched files in place")
             return result
 
-        for path in reversed(self._created_backups):
+        # Preparation failure and benchmark cleanup can both trigger restore.
+        while self._created_backups:
+            path = self._created_backups[-1]
             backup = Path(str(path) + BACKUP_SUFFIX)
             if not backup.exists():
                 result["warnings"].append(f"backup missing for restore: {backup}")
+                self._created_backups.pop()
                 continue
             shutil.move(str(backup), str(path))
+            self._created_backups.pop()
             result["restored_files"].append(str(path))
-            logger.info("Restored TraceLens preprocess patch: %s", path)
+            logger.info("Restored %s patch: %s", self._patch_purpose("preprocess"), path)
         return result
 
     def _prepare_vllm_env(
@@ -948,12 +1115,12 @@ class TraceLensInferencePipeline:
         self._backup_file(path)
         path.write_text(text.replace(old, new, 1), encoding="utf-8")
         result["patched_files"].append(str(path))
-        logger.info("Patched benchmark_lib.sh for TraceLens inference profiling")
+        logger.info("Patched benchmark_lib.sh for %s", self._patch_purpose("inference profiling"))
 
     def _patch_sglang_benchmark_serving(
         self,
-        max_iters: int,
-        delay_iters: int,
+        max_iters: int | None,
+        delay_iters: int | None,
         result: Dict[str, Any],
         profile_request: Optional[Dict[str, Any]] = None,
     ) -> None:
@@ -965,16 +1132,16 @@ class TraceLensInferencePipeline:
             r'"num_steps"\s*:\s*1,\s*"merge_profiles"\s*:\s*True,'
             r'\s*"profile_by_stage"\s*:\s*True'
         )
-        window = (
-            '"start_step": %s, "num_steps": %s, '
-            '"merge_profiles": False, "profile_by_stage": False'
-        )
+        bounds = '"start_step": %s, "num_steps": %s, '
+        unmerged = '"merge_profiles": False, "profile_by_stage": False'
         fields = "".join(
             f"{json.dumps(name)}: {value!r}, "
             for name, value in sorted((profile_request or {}).items())
         )
-        steady_repl = fields + window % (delay_iters, max_iters)
-        earlier = r'(?:"\w+": [^,{}]+, )*' + re.escape(window) % (r"\d+", r"\d+")
+        steady_repl = fields + ("" if max_iters is None else bounds % (delay_iters, max_iters)) + unmerged
+        earlier = (
+            r'(?:"\w+": [^,{}]+, )*(?:' + re.escape(bounds) % (r"\d+", r"\d+") + ")?" + re.escape(unmerged)
+        )
         self._recover_interrupted_patch(path, result, common_anchor, earlier)
         text = path.read_text(encoding="utf-8")
         if steady_repl in text:
@@ -987,7 +1154,7 @@ class TraceLensInferencePipeline:
         text = re.sub(common_anchor, lambda _match: steady_repl, text, count=1)
         path.write_text(text, encoding="utf-8")
         result["patched_files"].append(str(path))
-        logger.info("Patched SGLang benchmark_serving.py for TraceLens inference profiling")
+        logger.info("Patched SGLang benchmark_serving.py for %s", self._patch_purpose("inference profiling"))
 
     def _recover_interrupted_patch(
         self, path: Path, result: Dict[str, Any], anchor: str, patched: str
@@ -1997,10 +2164,41 @@ class TraceLensInferencePipeline:
         return env
 
 
+def rank_trace_patterns(framework: str, rank: int) -> list[str]:
+    """Return framework-specific trace filename patterns for one rank."""
+    if framework == "vllm":
+        return [
+            f"*-rank_{rank}.*trace.json.gz",
+            f"*rank{rank}.*pt.trace.json.gz",
+            f"*rank{rank}_*pt.trace.json.gz",
+            f"*rank-{rank}.*trace.json.gz",
+        ]
+    return [f"*TP-{rank}.trace.json.gz", f"*TP-{rank}-*.trace.json.gz", f"*TP-{rank}.*trace.json.gz"]
+
+
+def export_rank(framework: str, name: str, ranks: int) -> int | None:
+    """Return the rank only when the trace filename identifies it unambiguously."""
+    import fnmatch
+
+    stated = [rank for rank in range(int(ranks))
+              if any(fnmatch.fnmatchcase(name, pattern) for pattern in rank_trace_patterns(framework, rank))]
+    return stated[0] if len(stated) == 1 else None
+
+
 def is_tracelens_inference_enabled(config: BenchmarkConfig) -> bool:
     """Return True when benchmark config requests TraceLens inference mode."""
     tl_config = config.profiler.tracelens
     return bool(tl_config.enabled and tl_config.is_inference_mode)
+
+
+def needs_trace_window_preparation(config: BenchmarkConfig) -> bool:
+    """Prepare the server window for TraceLens inference or local ProfileLens runs."""
+    if getattr(config, "workload_command", None) is not None:
+        return False
+    if is_tracelens_inference_enabled(config):
+        return True
+    return bool(config.profiler.profilelens.enabled and config.run_mode == "local"
+                and config.framework in ("vllm", "sglang"))
 
 
 __all__ = [
@@ -2013,6 +2211,7 @@ __all__ = [
     "docker_image_env",
     "fit_window_to_run",
     "is_tracelens_inference_enabled",
+    "needs_trace_window_preparation",
     "resolve_tl_extension",
     "trace_arch_platform_from_runner",
 ]

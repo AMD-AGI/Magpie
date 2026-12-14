@@ -22,12 +22,14 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from ...core.ray_executor import RayJobExecutor
     from ...core.task import Task
+    from .replay import Replay
 
 from ...utils.gpu import GPUVendor, detect_gpu, find_idle_gpus, get_amd_compute_specs
 from ...utils.gpu_monitor import GPUMonitor
@@ -54,6 +56,7 @@ from .tracelens import TraceLensAnalyzer
 from .tracelens_inference import (
     TraceLensInferencePipeline,
     is_tracelens_inference_enabled,
+    needs_trace_window_preparation,
 )
 from .tracelens_runtime import prepare_tracelens_runtime_image
 from .workspace import WorkspaceManager
@@ -152,6 +155,7 @@ class BenchmarkMode:
         )
         self._task_id: Optional[str] = None
         self._server_env: Dict[str, str] = {}
+        self._replay: Replay | None = None
     
     @property
     def _managed_agentx(self) -> Optional[Dict[str, Any]]:
@@ -206,6 +210,13 @@ class BenchmarkMode:
         Returns:
             BenchmarkResult with metrics and profiling data
         """
+        # Keep client patches for both passes, then restore them even on interruption.
+        with ExitStack() as cleanup:
+            self._replay = None
+            cleanup.callback(setattr, self, "_replay", None)
+            return self._run(task_id, cleanup)
+
+    def _run(self, task_id: str | None, cleanup: ExitStack) -> BenchmarkResult:
         self._task_id = task_id or f"bench_{int(time.time())}"
         start_time = time.time()
         
@@ -214,7 +225,11 @@ class BenchmarkMode:
         # Ray mode: delegate to remote cluster and return when complete
         if self.config.is_ray:
             return self._execute_ray_benchmark()
-        
+
+        # Native workloads manage their own engine and profiling window.
+        if self.config.workload_command is not None:
+            return self._run_workload_command(start_time)
+
         # 0. Ensure InferenceX is available (auto-clone if needed)
         try:
             self.config.inferencex_path = ensure_inferencex_available(
@@ -364,18 +379,30 @@ class BenchmarkMode:
                     "analysis_mode": self.config.profiler.tracelens.analysis_mode,
                     "runtime_error": str(e),
                 }
-                self.workspace_mgr.save_report(result.to_dict())
-                self.workspace_mgr.save_summary(result.get_summary())
-                return result
+                return self._save_result(result)
 
-        # 4b. TraceLens inference mode needs to adjust profiler envs and a
-        # small number of InferenceX helper files before the benchmark starts.
+        # 4b. Prepare the trace window for TraceLens inference or ProfileLens.
         tracelens_inference_pipeline: Optional[TraceLensInferencePipeline] = None
         tracelens_preprocess_result: Optional[Dict[str, Any]] = None
         self._server_env = {}
-        if is_tracelens_inference_enabled(self.config):
-            logger.info("Preparing TraceLens inference-mode benchmark hooks")
+        if needs_trace_window_preparation(self.config):
+            if is_tracelens_inference_enabled(self.config):
+                logger.info("Preparing TraceLens inference-mode benchmark hooks")
+            else:
+                logger.info(
+                    "Preparing the profiler window of the benchmark (TraceLens: %s)",
+                    f"{self.config.profiler.tracelens.analysis_mode} analysis"
+                    if self.config.profiler.tracelens.enabled else "off",
+                )
             tracelens_inference_pipeline = TraceLensInferencePipeline(self.config)
+            restore_result = {}
+
+            def restore_client() -> None:
+                restore_result.update(tracelens_inference_pipeline.restore())
+                for warning in restore_result.get("warnings", []):
+                    logger.warning("Profiler window restore warning: %s", warning)
+
+            cleanup.callback(restore_client)
             try:
                 tracelens_preprocess_result = tracelens_inference_pipeline.prepare(
                     workspace,
@@ -394,7 +421,7 @@ class BenchmarkMode:
                     self.config.to_dict(),
                 )
             except Exception as e:
-                restore_result = tracelens_inference_pipeline.restore()
+                cleanup.close()
                 result = BenchmarkResult(
                     success=False,
                     framework=self.config.framework,
@@ -403,17 +430,18 @@ class BenchmarkMode:
                     execution_time=time.time() - start_time,
                     profiling_enabled=self.config.profiler.torch_profiler.enabled,
                 )
-                result.errors.append(f"TraceLens preprocess failed: {e}")
-                result.tracelens_analysis = {
-                    "enabled": True,
-                    "analysis_mode": "inference",
-                    "preprocess_error": str(e),
-                    "restore": restore_result,
-                }
-                self.workspace_mgr.save_report(result.to_dict())
-                self.workspace_mgr.save_summary(result.get_summary())
-                return result
-        
+                if self.config.profiler.tracelens.enabled:
+                    result.errors.append(f"TraceLens preprocess failed: {e}")
+                    result.tracelens_analysis = {
+                        "enabled": True,
+                        "analysis_mode": self.config.profiler.tracelens.analysis_mode,
+                        "preprocess_error": str(e),
+                        "restore": restore_result,
+                    }
+                else:
+                    result.errors.append(f"Preparing the profiler window failed: {e}")
+                return self._save_result(result)
+
         (workspace / "inferencex_source.json").write_text(
             json.dumps(inferencex_provenance(self.config.inferencex_path), indent=2)
         )
@@ -588,6 +616,8 @@ class BenchmarkMode:
             logger.info(
                 "EVAL_ONLY: accuracy artifacts present; skipping missing inferencex_result.json"
             )
+        elif self.config.client_command:
+            logger.info("client_command: the client wrote no inferencex_result.json; no throughput metrics")
         else:
             result.success = False
             mode_label = "locally" if self.config.is_local else "inside container"
@@ -634,7 +664,7 @@ class BenchmarkMode:
                 logger.info(
                     "EVAL_ONLY: accepting accuracy-only result without throughput metrics"
                 )
-            else:
+            elif not self.config.client_command:
                 result.success = False
                 result.errors.append(
                     "Benchmark produced no valid throughput/latency metrics"
@@ -729,38 +759,107 @@ class BenchmarkMode:
                         tracelens_result = self._run_tracelens_analysis(
                             torch_trace_dir, workspace
                         )
-                    if tracelens_preprocess_result is not None:
-                        tracelens_result["preprocess"] = tracelens_preprocess_result
                     result.tracelens_analysis = tracelens_result
 
                 if self.config.gap_analysis.enabled:
                     gap_result = self._run_gap_analysis(torch_trace_dir, workspace)
                     result.gap_analysis = gap_result
 
-        if tracelens_inference_pipeline is not None:
-            restore_result = tracelens_inference_pipeline.restore()
+        if tracelens_inference_pipeline is not None and self.config.profiler.tracelens.enabled:
             if result.tracelens_analysis is None:
                 result.tracelens_analysis = {
                     "enabled": True,
-                    "analysis_mode": "inference",
+                    "analysis_mode": self.config.profiler.tracelens.analysis_mode,
                 }
-            if (
-                tracelens_preprocess_result is not None
-                and "preprocess" not in result.tracelens_analysis
-            ):
-                result.tracelens_analysis["preprocess"] = tracelens_preprocess_result
+            result.tracelens_analysis["preprocess"] = tracelens_preprocess_result
             result.tracelens_analysis["restore"] = restore_result
-            for warning in restore_result.get("warnings", []):
-                logger.warning("TraceLens restore warning: %s", warning)
 
-        # Save report
+        return self._finish_benchmark(
+            workspace, result, preprocess=tracelens_preprocess_result, replay=self._replay, cleanup=cleanup
+        )
+
+    def _save_result(self, result: BenchmarkResult) -> BenchmarkResult:
         self.workspace_mgr.save_report(result.to_dict())
         self.workspace_mgr.save_summary(result.get_summary())
-        
-        logger.info(f"Benchmark completed in {result.execution_time:.2f}s")
-        
         return result
-    
+
+    def _finish_benchmark(
+        self,
+        workspace: Path,
+        result: BenchmarkResult,
+        *,
+        preprocess: dict[str, Any] | None = None,
+        command: dict[str, Any] | None = None,
+        replay: "Replay | None" = None,
+        cleanup: ExitStack | None = None,
+    ) -> BenchmarkResult:
+        """Preserve the benchmark result if counter replay is interrupted."""
+        if self.config.profiler.profilelens.enabled:
+            from .profilelens_request import run_after_benchmark
+
+            self._save_result(result)
+            run_after_benchmark(
+                self.config, workspace, result, preprocess=preprocess, command=command, replay=replay
+            )
+        if cleanup is not None:
+            cleanup.close()  # Persist the restoration outcome with the final result.
+        logger.info("Benchmark completed in %.2fs", result.execution_time)
+        return self._save_result(result)
+
+    def _run_workload_command(self, start_time: float) -> BenchmarkResult:
+        """Run a native workload with the caller's device settings."""
+        from . import trace_observer, workload_command
+        from .replay import Replay, clear_launch_controls
+
+        result = BenchmarkResult(
+            framework=self.config.framework, model=self.config.model, scenario="workload-command",
+            profiling_enabled=True,
+        )
+        cwd = os.getcwd()
+        env = os.environ.copy()
+        env.update({str(name).upper(): str(value) for name, value in self.config.envs.items()})
+        clear_launch_controls(env)
+        try:
+            # Resolve once so the original and replay use the same virtual environment.
+            argv = workload_command.resolved(workload_command.words(self.config.workload_command), env, cwd)
+        except ValueError as exc:
+            result.errors.append(str(exc))
+            return result
+
+        workspace = self.workspace_mgr.create(self.config.to_dict())
+        result.workspace_dir = str(workspace)
+        replay = Replay(argv, env, cwd)
+        receipt = trace_observer.command_environment(self.config, workspace, env)
+        if receipt.get("status") != "prepared":
+            result.errors.append(
+                "workload_command: the worker hooks of ProfileLens could not be prepared, and without them "
+                f"the profiler exports of the run cannot be told apart: {receipt.get('reason')}. "
+                "The command was not started."
+            )
+            result.execution_time = time.time() - start_time
+            return self._save_result(result)
+
+        logger.info("Running the workload command in %s", cwd)
+        try:
+            done = workload_command.run(argv, env, cwd, self.config.timeout_seconds)
+        except OSError as exc:
+            result.errors.append(f"The workload command could not run: {exc}")
+            result.execution_time = time.time() - start_time
+            return self._save_result(result)
+
+        self._save_logs(workspace, done["stdout"], done["stderr"])
+        if done["timed_out"]:
+            result.errors.append(f"The workload command timed out after {self.config.timeout_seconds}s")
+        elif done["returncode"] != 0:
+            result.errors.append(f"The workload command failed with code {done['returncode']}")
+            if done["stderr"]:
+                result.errors.append(f"stderr (last 1000 chars): {done['stderr'][-1000:]}")
+        else:
+            result.success = True
+        result.execution_time = time.time() - start_time
+        command = {"argv": argv, "started_unix": done["started_unix"]}
+        return self._finish_benchmark(workspace, result, command=command, replay=replay)
+
     def _analyze_agentx_profile_series(
         self, result: BenchmarkResult, capture: Dict[str, Any], workspace: Path
     ) -> None:
@@ -1226,12 +1325,7 @@ class BenchmarkMode:
     def _set_generic_eval_defaults(
         self, env: dict[str, str], benchmark_script: str
     ) -> None:
-        """Supply workflow-owned inputs required by InferenceX's local eval.
-
-        Generic scripts use the upstream eval functions without the upstream
-        workflow. Preserve explicit values, keep custom scripts and AgentX
-        unchanged, and never fetch a host credential for a Docker benchmark.
-        """
+        """Supply defaults for the bundled InferenceX evaluation scripts."""
         if self.config.is_agentx or Path(benchmark_script).name not in MAGPIE_BUILTIN_SCRIPTS:
             return
         env.setdefault("EVAL_ONLY", "false")
@@ -1325,8 +1419,6 @@ class BenchmarkMode:
             env_vars.update(launch_environment(self.config, workspace))
         if phase == "server" and server_pid_file is not None:
             env_vars["MAGPIE_SERVER_PID_FILE"] = str(server_pid_file)
-        self._add_server_env(env_vars, benchmark_script)
-
         if self.config.profiler.torch_profiler.enabled:
             torch_trace_dir = workspace / "torch_trace"
             torch_trace_dir.mkdir(parents=True, exist_ok=True)
@@ -1336,16 +1428,36 @@ class BenchmarkMode:
             env_vars["ATOM_TORCH_PROFILER_DIR"] = str(torch_trace_dir)
         self._set_sglang_profile_admin_key(env_vars, inherited=env)
 
-        hf_token = os.environ.get("HF_TOKEN", "")
-        if hf_token:
-            env_vars["HF_TOKEN"] = hf_token
-
         env_vars["SERVER_LOG"] = str(workspace / "server.log")
 
         for key, value in env_vars.items():
             env[key] = str(value)
 
         self._set_generic_eval_defaults(env, benchmark_script)
+        # A nested launch must not inherit the parent's counter controls.
+        for name in list(env):
+            if name == "MAGPIE_OBSERVED_HOST_RUN" or name.startswith("MAGPIE_COUNTER_"):
+                env.pop(name)
+        if self.config.profiler.profilelens.enabled:
+            from .replay import Replay, clear_launch_controls
+
+            clear_launch_controls(env)
+            if env.get("BENCHMARK_BASE_URL"):
+                raise ValueError("Magpie must start a local server for each pass. BENCHMARK_BASE_URL is unsupported")
+            # Save the launch before trace tools add first-pass hooks.
+            script = Path(benchmark_script)
+            if (phase == "all" and script.name in MAGPIE_BUILTIN_SCRIPTS
+                    and not script.stem.endswith("_mm") and self._is_magpie_script(benchmark_script)):
+                self._replay = Replay(cmd, env)
+
+        self._add_server_env(env, benchmark_script)
+        if self.config.profiler.profilelens.enabled and phase != "client":
+            from .trace_observer import fixed_launch_environment, trace_defaults
+
+            trace_defaults(self.config.framework, env)
+            env.update(fixed_launch_environment(
+                self.config, workspace, benchmark_script, inferencex_path, env,
+                magpie_script=self._is_magpie_script(benchmark_script)))
         return cmd, env
 
     def _execute_local_benchmark_with_reuse(
@@ -2311,13 +2423,23 @@ class BenchmarkMode:
         )
 
         try:
-            process = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=deadline,
-                env=env,
-            )
+            if self.config.profiler.profilelens.enabled:
+                from .workload_command import run
+
+                done = run(cmd, env, os.getcwd(), deadline)
+                if done["timed_out"]:
+                    raise subprocess.TimeoutExpired(
+                        cmd, deadline, output=done["stdout"], stderr=done["stderr"]
+                    )
+                process = subprocess.CompletedProcess(cmd, done["returncode"], done["stdout"], done["stderr"])
+            else:
+                process = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=deadline,
+                    env=env,
+                )
 
             stdout = process.stdout or ""
             stderr = process.stderr or ""

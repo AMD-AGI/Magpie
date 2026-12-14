@@ -31,5 +31,31 @@ stop_benchmark_server_stack() {
 
 # Magpie script traps use this name; InferenceX single_node may use either.
 magpie_stop_benchmark_server_stack() {
-    stop_benchmark_server_stack "$@"
+    local rc=$?
+    if [[ -z "${MAGPIE_COUNTER_DIR:-}" ]]; then
+        stop_benchmark_server_stack "$@"
+        return
+    fi
+
+    # Let the supervisor flush worker counters before stopping the server.
+    trap - EXIT
+    trap '' INT TERM
+    set +x
+    local grace="${PROFILELENS_SHUTDOWN_SECONDS:-360}"
+    [[ "$grace" =~ ^[1-9][0-9]*$ ]] || grace=360
+    local deadline=$((SECONDS + grace))
+    if ! : > "$MAGPIE_COUNTER_DIR/finish"; then
+        stop_benchmark_server_stack "$1"
+        exit 1
+    fi
+    while kill -0 "$1" 2>/dev/null; do
+        if (( SECONDS >= deadline )); then
+            echo "Counter server did not finish within $grace seconds" >&2
+            stop_benchmark_server_stack "$1"
+            exit 124
+        fi
+        sleep 0.25
+    done
+    wait "$1" || rc=$?
+    exit "$rc"
 }

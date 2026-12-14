@@ -27,6 +27,8 @@ subtrees:
       title: Analyze and compare kernels
     - file: how-to/benchmarking/benchmark
       title: Benchmark frameworks
+    - file: how-to/benchmarking/profilelens
+      title: Kernel report with ProfileLens
     - file: how-to/ray
       title: Run on a Ray cluster
     - file: how-to/mcp-and-skills
