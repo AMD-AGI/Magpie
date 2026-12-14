@@ -835,6 +835,116 @@ def test_reuse_attach_decisions_and_wait(monkeypatch, tmp_path):
     assert mode._reuse_wait_health(9000, 2) is True
 
 
+@pytest.mark.parametrize(
+    "host,profile,expected",
+    [
+        (None, {}, "1"),
+        ("", {}, "1"),
+        ("0", {}, "0"),
+        ("1", {"sglang_use_aiter": 0}, "0"),
+        ("0", {"SGLANG_USE_AITER": 1}, "1"),
+        ("0", {"SGLANG_USE_AITER": ""}, "1"),
+    ],
+)
+def test_local_mi355x_sglang_reuse_records_the_effective_aiter_setting(
+    monkeypatch, tmp_path, host, profile, expected
+):
+    if host is None:
+        monkeypatch.delenv("SGLANG_USE_AITER", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_USE_AITER", host)
+    config = make_config(
+        tmp_path, framework="sglang", runner_type="mi355x", envs=profile
+    )
+    mode = BenchmarkMode(config)
+    metadata = mode._desired_reuse_server_meta(9000, script_name="sglang_mi355x.sh")
+    assert metadata["sglang_use_aiter"] == expected
+    assert "SGLANG_USE_AITER" not in metadata["server_env"]
+
+
+@pytest.mark.parametrize(
+    "run_mode,script",
+    [("docker", "sglang_mi355x.sh"), ("local", "sglang_mi300x.sh")],
+)
+def test_other_sglang_launchers_ignore_host_aiter_for_reuse(
+    monkeypatch, tmp_path, run_mode, script
+):
+    monkeypatch.setenv("SGLANG_USE_AITER", "0")
+    config = make_config(tmp_path, framework="sglang", run_mode=run_mode)
+    mode = BenchmarkMode(config)
+    metadata = mode._desired_reuse_server_meta(
+        9000, docker_image="image:test", script_name=script
+    )
+    assert "sglang_use_aiter" not in metadata
+    assert "SGLANG_USE_AITER" not in metadata["server_env"]
+
+
+def test_local_mi355x_sglang_reuse_rejects_host_aiter_changes(monkeypatch, tmp_path):
+    monkeypatch.setenv("SGLANG_USE_AITER", "1")
+    config = make_config(
+        tmp_path,
+        framework="sglang",
+        runner_type="mi355x",
+        envs={"PORT": "9000"},
+        server_lifecycle=ServerLifecycleConfig(
+            enabled=True, pid_dir=str(tmp_path / "pids")
+        ),
+    )
+    mode = BenchmarkMode(config)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    script = "sglang_mi355x.sh"
+    monkeypatch.setattr(mode, "_get_benchmark_script", lambda _: f"benchmarks/{script}")
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_wait_health", lambda *args: True)
+    started = []
+    clients = []
+    monkeypatch.setattr(mode, "_reuse_http_healthy", lambda _: bool(started))
+
+    def launch(cmd, *, env, **kwargs):
+        started.append(env["SGLANG_USE_AITER"])
+        Path(env["MAGPIE_SERVER_PID_FILE"]).write_text("123")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def run_client(*args, **kwargs):
+        clients.append(True)
+        return successful_result(), "", ""
+
+    monkeypatch.setattr(benchmarker.subprocess, "run", launch)
+    monkeypatch.setattr(mode, "_execute_local_benchmark", run_client)
+
+    result, _, _ = mode._execute_local_benchmark_with_reuse(workspace, "mi355x")
+    assert result.success
+    assert started == ["1"]
+    _, _, meta_file = mode._reuse_server_paths(9000)
+    metadata = mode._reuse_read_meta(meta_file)
+    assert metadata["sglang_use_aiter"] == "1"
+    assert mode._reuse_will_attach_to_existing_server(script)
+
+    legacy = dict(metadata)
+    legacy.pop("sglang_use_aiter")
+    legacy["server_env"] = {**metadata["server_env"], "SGLANG_USE_AITER": "1"}
+    mode._reuse_write_meta(meta_file, legacy)
+    assert not mode._reuse_will_attach_to_existing_server(script)
+    mode._reuse_write_meta(meta_file, metadata)
+
+    monkeypatch.setenv("SGLANG_USE_AITER", "0")
+    assert not mode._reuse_will_attach_to_existing_server(script)
+    result, _, _ = mode._execute_local_benchmark_with_reuse(workspace, "mi355x")
+    assert not result.success
+    assert "Reuse metadata mismatch" in result.errors[0]
+    assert "sglang_use_aiter" in result.errors[0]
+    assert clients == [True]
+
+    config.server_lifecycle.force_reuse = True
+    result, _, _ = mode._execute_local_benchmark_with_reuse(workspace, "mi355x")
+    assert result.success
+    assert mode._reuse_read_meta(meta_file)["sglang_use_aiter"] == "1"
+    config.server_lifecycle.force_reuse = False
+    assert not mode._reuse_will_attach_to_existing_server(script)
+    assert started == ["1"]
+
+
 def test_reuse_existing_server_client_and_cleanup(monkeypatch, tmp_path):
     mode = lifecycle_mode(tmp_path, cleanup=True)
     workspace = tmp_path / "workspace"

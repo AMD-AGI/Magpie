@@ -303,7 +303,7 @@ class BenchmarkMode:
                 # A mismatch is reported by the lifecycle executor below; GPU
                 # discovery must not fail first just because the old server is
                 # still occupying its devices.
-                self._reuse_will_attach_to_existing_server()
+                self._reuse_will_attach_to_existing_server(Path(benchmark_script).name)
                 logger.info(
                     "server_lifecycle: server detected on PORT=%s — skipping "
                     "gpu_selection.auto until ownership and compatibility are checked",
@@ -1347,9 +1347,10 @@ class BenchmarkMode:
         port = self._reuse_benchmark_port()
 
         pid_dir, pid_file, meta_file = self._reuse_server_paths(port)
-        desired = self._desired_reuse_server_meta(port)
+        desired = self._desired_reuse_server_meta(port, script_name=script_name)
 
-        if self._reuse_http_healthy(port):
+        using_existing_server = self._reuse_http_healthy(port)
+        if using_existing_server:
             stored_meta = self._reuse_read_meta(meta_file)
             if not lc.force_reuse:
                 mismatch = self._reuse_meta_mismatch(stored_meta, desired)
@@ -1388,6 +1389,8 @@ class BenchmarkMode:
                 phase="server",
                 server_pid_file=spawn_pid_path,
             )
+            if "sglang_use_aiter" in desired:
+                server_env["SGLANG_USE_AITER"] = desired["sglang_use_aiter"]
 
             logger.info(
                 "server_lifecycle: starting shared server phase (timeout %.0fs)",
@@ -1545,7 +1548,13 @@ class BenchmarkMode:
             )
         elif canonical_pid_text:
             merged = self._reuse_read_meta(meta_file) or {}
-            merged.update(desired)
+            # An explicit force-reuse can attach with a different AITER setting.
+            if not (
+                using_existing_server
+                and lc.force_reuse
+                and "sglang_use_aiter" in desired
+            ):
+                merged.update(desired)
             try:
                 merged["server_pid"] = int(canonical_pid_text.split()[0])
             except ValueError:
@@ -1812,7 +1821,7 @@ class BenchmarkMode:
         except (TypeError, ValueError):
             return 8888
 
-    def _reuse_will_attach_to_existing_server(self) -> bool:
+    def _reuse_will_attach_to_existing_server(self, script_name: str = "") -> bool:
         """Return whether lifecycle execution can safely attach client-only."""
         if (
             self.config.run_mode not in {"local", "docker"}
@@ -1827,7 +1836,9 @@ class BenchmarkMode:
         _, handle_file, meta_file = self._reuse_server_paths(port)
         stored = self._reuse_read_meta(meta_file)
         docker_image = self._select_image() if self.config.run_mode == "docker" else None
-        desired = self._desired_reuse_server_meta(port, docker_image=docker_image)
+        desired = self._desired_reuse_server_meta(
+            port, docker_image=docker_image, script_name=script_name
+        )
 
         if self.config.run_mode == "docker":
             container_ref = self._reuse_docker_container_ref(stored, handle_file)
@@ -1880,6 +1891,8 @@ class BenchmarkMode:
         self,
         port: int,
         docker_image: Optional[str] = None,
+        *,
+        script_name: str = "",
     ) -> Dict[str, Any]:
         upper = {
             str(k).upper(): str(v) for k, v in (self.config.envs or {}).items()
@@ -1924,6 +1937,14 @@ class BenchmarkMode:
             "inferencex_path": ix_path,
             "server_env": server_env,
         }
+        if self.config.is_local and script_name == "sglang_mi355x.sh":
+            # The profile overlays the host environment before the shell defaults
+            # an unset or empty value to 1. Record the effective launch value.
+            requested = upper.get(
+                "SGLANG_USE_AITER", os.environ.get("SGLANG_USE_AITER")
+            )
+            desired["sglang_use_aiter"] = requested or "1"
+            server_env.pop("SGLANG_USE_AITER", None)
         if self.config.run_mode == "docker":
             desired["run_mode"] = "docker"
             desired["docker_image"] = str(docker_image or self._select_image())
@@ -1952,6 +1973,8 @@ class BenchmarkMode:
             ("inferencex_path", "inferencex_path"),
             ("server_env", "server_env"),
         )
+        if "sglang_use_aiter" in desired:
+            check_keys += (("sglang_use_aiter", "sglang_use_aiter"),)
         if desired.get("run_mode") == "docker":
             check_keys += (
                 ("run_mode", "run_mode"),
