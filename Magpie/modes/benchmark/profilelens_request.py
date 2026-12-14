@@ -50,13 +50,17 @@ REPORT_TITLE = "Magpie Kernel Report"
 
 def analysis_python(settings) -> str:
     """Resolve relative interpreter paths before changing directories."""
-    interpreter = os.path.expanduser(settings.python or sys.executable)
+    interpreter = os.path.expanduser(settings.python or settings._managed_python or sys.executable)
     return os.path.abspath(interpreter) if os.path.dirname(interpreter) else interpreter
 
 
 def subprocess_environment(pl_config, *, command: bool = False) -> dict[str, str]:
     """Configure ProfileLens while preserving the native workload environment."""
     env = os.environ.copy()
+    if pl_config._managed_python and not pl_config.python:
+        # Avoid loading an older ProfileLens from the workload's search path.
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
     if pl_config.home:
         env["PROFILELENS_HOME"] = os.path.abspath(os.path.expanduser(pl_config.home))
     if command:

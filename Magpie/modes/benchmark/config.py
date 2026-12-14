@@ -446,6 +446,7 @@ class ProfileLensConfig:
     # Install worker hooks before the original trace.
     original_trace_hooks: bool = True
     top_k: int = 3
+    _managed_python: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if type(self.top_k) is not int or self.top_k < 1:
@@ -463,14 +464,14 @@ class ProfileLensConfig:
         return {
             option.name: getattr(self, option.name)
             for option in fields(self)
-            if option.name == "enabled" or getattr(self, option.name) != option.default
+            if option.init and (option.name == "enabled" or getattr(self, option.name) != option.default)
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProfileLensConfig":
         if not isinstance(data, dict):
             raise TypeError("profiler.profilelens must be a mapping with an enabled switch")
-        unknown = sorted(set(data) - {option.name for option in fields(cls)})
+        unknown = sorted(set(data) - {option.name for option in fields(cls) if option.init})
         if unknown:
             raise ValueError(f"Unknown profilelens keys: {', '.join(unknown)}")
         return cls(**data)

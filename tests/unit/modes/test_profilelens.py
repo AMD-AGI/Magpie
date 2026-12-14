@@ -6,13 +6,40 @@ from pathlib import Path
 
 import pytest
 
-from Magpie.modes.benchmark import profilelens_request, workload_command
+from Magpie.modes.benchmark import (
+    profilelens_request,
+    profilelens_runtime,
+    workload_command,
+)
 from Magpie.modes.benchmark.benchmarker import BenchmarkMode
 from Magpie.modes.benchmark.config import BenchmarkConfig
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_profilelens_installs_once_when_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    installs = []
+
+    def run(argv, **kwargs):
+        if "-c" in argv:
+            ready = argv[0] != sys.executable and bool(installs)
+            return subprocess.CompletedProcess(argv, 0 if ready else 1)
+        if "pip" in argv:
+            installs.append(argv)
+        else:
+            python = Path(argv[-1]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.touch(mode=0o755)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    python = profilelens_runtime.ensure_profilelens()
+    assert profilelens_runtime.ensure_profilelens() == python
+    assert len(installs) == 1 and installs[0][0] == python
+    assert "git+https://github.com/AMD-AGI/ProfileLens.git@main" in installs[0]
 
 
 @pytest.mark.parametrize("outcome", ["complete", "changed_plan", "failed_workload"])
@@ -139,6 +166,7 @@ def test_profilelens_workload_replay(monkeypatch, tmp_path, outcome):
         (out / "result.json").write_text(json.dumps(result))
         return 0
 
+    monkeypatch.setattr(profilelens_runtime, "_ready", lambda python: True)
     monkeypatch.setattr(subprocess, "run", prepare_trace)
     monkeypatch.setattr(workload_command, "run", run_workload)
     monkeypatch.setattr(profilelens_request, "_report_process", report_stage)

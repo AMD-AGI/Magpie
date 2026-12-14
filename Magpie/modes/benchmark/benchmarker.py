@@ -226,6 +226,23 @@ class BenchmarkMode:
         if self.config.is_ray:
             return self._execute_ray_benchmark()
 
+        profilelens = self.config.profiler.profilelens
+        if profilelens.enabled and not profilelens.python:
+            from .profilelens_runtime import ensure_profilelens
+
+            try:
+                profilelens._managed_python = ensure_profilelens()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                return BenchmarkResult(
+                    framework=self.config.framework,
+                    model=self.config.model,
+                    success=False,
+                    errors=[
+                        f"ProfileLens setup failed: {exc}. Set benchmark.profiler.profilelens.python "
+                        "to an interpreter with ProfileLens 2.x installed."
+                    ],
+                )
+
         # Native workloads manage their own engine and profiling window.
         if self.config.workload_command is not None:
             return self._run_workload_command(start_time)

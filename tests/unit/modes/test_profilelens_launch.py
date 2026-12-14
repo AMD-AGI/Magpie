@@ -128,7 +128,10 @@ def test_served_hooks_are_isolated_from_client_and_replay(
 
 
 def test_native_workload_needs_trace_hooks(tmp_path, monkeypatch):
-    cfg = profiled(workload_command=[sys.executable, "run.py"])
+    cfg = profiled(
+        workload_command=[sys.executable, "run.py"],
+        profiler={"profilelens": {"enabled": True, "python": sys.executable}},
+    )
     failed = subprocess.CompletedProcess([], 1, stderr="ProfileLens unavailable")
     monkeypatch.setattr(subprocess, "run", Mock(return_value=failed))
     result = BenchmarkMode(cfg, output_dir=str(tmp_path)).run()

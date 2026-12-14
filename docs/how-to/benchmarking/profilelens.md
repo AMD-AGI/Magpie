@@ -11,8 +11,10 @@ each kernel's estimated headroom by its share of GPU time.
 
 ## Quick start
 
-Install ProfileLens 2.0 in Magpie's Python environment. In your local
-benchmark YAML, set `benchmark.profiler.profilelens.enabled` to `true`.
+Set `benchmark.profiler.profilelens.enabled` to `true` in your local benchmark
+YAML. Magpie uses an existing ProfileLens 2.x installation when available.
+Otherwise it installs [ProfileLens from `main`](https://github.com/AMD-AGI/ProfileLens/tree/main)
+in a separate Python environment and reuses it on subsequent runs.
 
 Set the framework, model path, and tensor parallel size (`TP`) in the
 [example YAML](../../../examples/benchmarks/benchmark_vllm_profilelens.yaml).
@@ -106,7 +108,7 @@ Set these under `benchmark.profiler.profilelens`.
 | Option | Default | Description |
 |---|---|---|
 | `top_k` | `3` | Number of kernels to profile, e.g. `top_k: 5` |
-| `python` | Magpie's Python | Interpreter for a separate ProfileLens installation |
+| `python` | Automatic | Use an existing ProfileLens interpreter and skip automatic installation |
 | `home` | Unset | Set `PROFILELENS_HOME` |
 | `original_trace_hooks` | `true` | Capture input and graph details. Required for `workload_command` |
 
