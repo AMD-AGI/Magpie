@@ -56,8 +56,8 @@ if [[ "$version" == "" || $version -lt 177 ]]; then
   export HSA_NO_SCRATCH_RECLAIM=1
 fi
 
-# SGLang optimizations for MI355X
-export SGLANG_USE_AITER=1
+# Default to AITER, while preserving an explicit profile override (including 0).
+export SGLANG_USE_AITER="${SGLANG_USE_AITER:-1}"
 
 WORKSPACE_DIR=${RESULT_DIR:-/workspace}
 SERVER_LOG=${SERVER_LOG:-$WORKSPACE_DIR/server.log}
