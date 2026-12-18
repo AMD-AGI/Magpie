@@ -49,6 +49,18 @@ else
   }
 fi
 
+# Pass the counter prefix to the engine only, preserving argument boundaries.
+MAGPIE_ENGINE_PREFIX=()
+if [[ -n "${MAGPIE_COUNTER_DIR:-}" ]]; then
+  [[ "${MAGPIE_COUNTER_ARGC:-}" =~ ^[1-9][0-9]*$ ]] || exit 2
+  for ((prefix_index=0; prefix_index<MAGPIE_COUNTER_ARGC; prefix_index++)); do
+    prefix_name="MAGPIE_COUNTER_ARG_$prefix_index"
+    MAGPIE_ENGINE_PREFIX+=("${!prefix_name?}")
+    unset "$prefix_name"
+  done
+  unset MAGPIE_COUNTER_ARGC prefix_index prefix_name
+fi
+
 # Server-only environment. The MAGPIE_SERVER_ENV_ and MAGPIE_SERVER_UNSET_
 # prefixes are reserved for it:
 #   MAGPIE_SERVER_ENV_<NAME>=<value>  the server gets NAME=<value>
@@ -68,6 +80,7 @@ magpie_server_env() {
   for name in ${!MAGPIE_SERVER_ENV_@}; do
     MAGPIE_SERVER_ENV+=("${name#MAGPIE_SERVER_ENV_}=${!name}")
   done
+  MAGPIE_SERVER_ENV+=("${MAGPIE_ENGINE_PREFIX[@]}")
 }
 
 # magpie_server_env_prepend NAME VALUE: put VALUE in front of the server's

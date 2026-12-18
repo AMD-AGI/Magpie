@@ -1,0 +1,21 @@
+# Set the model path and tensor parallel size (TP) for your allocation.
+# magpie benchmark --benchmark-config examples/benchmarks/benchmark_vllm_profilelens.yaml
+
+benchmark:
+  framework: vllm  # vllm or sglang
+  model: /models/your-model
+  run_mode: local
+  gpu_selection:
+    auto: false
+  envs:
+    TP: 8
+    CONC: 4
+    ISL: 256
+    OSL: 32
+  profiler:
+    profilelens:
+      enabled: true
+      # top_k: 5  # Defaults to 3 kernels.
+    # Uncomment to rank kernels with TraceLens.
+    # tracelens:
+    #   enabled: true

@@ -28,6 +28,7 @@ source code is hosted in the
 
       * :doc:`Analyze and compare kernels <how-to/analyze-compare>`
       * :doc:`Benchmark frameworks <how-to/benchmarking/benchmark>`
+      * :doc:`Kernel report with ProfileLens <how-to/benchmarking/profilelens>`
       * :doc:`Run on a Ray cluster <how-to/ray>`
       * :doc:`MCP server and agent skills <how-to/mcp-and-skills>`
       * :doc:`Find kernel sources <how-to/kernel-source-finder>`

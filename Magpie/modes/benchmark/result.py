@@ -176,6 +176,9 @@ class BenchmarkResult:
     quality_gate: Optional[Dict[str, Any]] = None
     latency_s: Optional[float] = None
     
+    # ProfileLens status, gaps and workspace-relative report links.
+    profilelens: dict[str, Any] | None = None
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         d = {
@@ -212,6 +215,8 @@ class BenchmarkResult:
             d["publishable"] = self.publishable
         if self.agentx_metrics is not None:
             d["agentx_metrics"] = self.agentx_metrics
+        if self.profilelens is not None:
+            d["profilelens"] = self.profilelens
         return d
     
     def get_summary(self) -> str:
@@ -293,6 +298,11 @@ class BenchmarkResult:
                 for err in self.tracelens_analysis["errors"]:
                     lines.append(f"  Warning: {err}")
         
+        if self.profilelens is not None:
+            from .profilelens_request import summary_lines
+
+            lines.extend(summary_lines(self.profilelens))
+
         if self.gap_analysis:
             lines.extend(["", "Gap Analysis:"])
             ga = self.gap_analysis

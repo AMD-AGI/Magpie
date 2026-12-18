@@ -68,9 +68,7 @@ class WorkspaceManager:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         workspace_name = f"benchmark_{self.framework}_{timestamp}"
         
-        # Create workspace directory with absolute path (required for Docker volume mounts)
-        workspace_path = (self.base_dir / workspace_name).resolve()
-        workspace_path.mkdir(parents=True, exist_ok=True)
+        workspace_path = self._new_directory(workspace_name)
         
         # Create subdirectories
         torch_trace_path = workspace_path / "torch_trace"
@@ -95,6 +93,24 @@ class WorkspaceManager:
         
         return workspace_path
     
+    _SAME_SECOND_LIMIT = 999
+
+    def _new_directory(self, name: str) -> Path:
+        """Reserve a unique workspace for concurrent runs, keeping suffixes sortable."""
+        base_path = self.base_dir.resolve()
+        base_path.mkdir(parents=True, exist_ok=True)
+        for number in range(1, self._SAME_SECOND_LIMIT + 1):
+            candidate = base_path / (name if number == 1 else f"{name}_{number:03d}")
+            try:
+                candidate.mkdir()
+            except FileExistsError:
+                continue
+            return candidate
+        raise RuntimeError(
+            f"No workspace was created: {base_path} already holds {self._SAME_SECOND_LIMIT} "
+            f"entries named {name}[_NNN]. Start the run again, or use another output directory."
+        )
+
     def _save_config_snapshot(self, workspace_path: Path, config: Dict[str, Any]) -> None:
         """Save configuration snapshot to workspace."""
         config_file = workspace_path / "config.yaml"

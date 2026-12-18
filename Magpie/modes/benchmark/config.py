@@ -9,7 +9,8 @@ Configuration classes for benchmark mode.
 
 import logging
 import math
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -291,6 +292,12 @@ class TraceLensConfig:
             and run_mode != "local"
         )
 
+    def stock_only(self, run_mode: str) -> bool:
+        """Use Magpie's built-in capability check when a local run needs no TraceLens tools."""
+        if self.enabled or run_mode != "local":
+            return self.builtin_stock(run_mode)
+        return self.capabilities != []
+
     def builtin_stock(self, run_mode: str) -> bool:
         """Unpatched local runs that list nothing use Magpie's own check, not TraceLens."""
         return (
@@ -430,6 +437,47 @@ class TraceLensConfig:
 
 
 @dataclass
+class ProfileLensConfig:
+    """ProfileLens kernel report settings for local vLLM or SGLang workloads."""
+
+    enabled: bool = False
+    python: str | None = None
+    home: str | None = None
+    # Install worker hooks before the original trace.
+    original_trace_hooks: bool = True
+    top_k: int = 3
+    _managed_python: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        if type(self.top_k) is not int or self.top_k < 1:
+            raise ValueError("profilelens.top_k must be a positive integer")
+        for name in ("python", "home"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"profilelens.{name} must be a nonempty path string")
+        for name in ("enabled", "original_trace_hooks"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"profilelens.{name} must be a boolean")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the enabled flag and non-default options."""
+        return {
+            option.name: getattr(self, option.name)
+            for option in fields(self)
+            if option.init and (option.name == "enabled" or getattr(self, option.name) != option.default)
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ProfileLensConfig":
+        if not isinstance(data, dict):
+            raise TypeError("profiler.profilelens must be a mapping with an enabled switch")
+        unknown = sorted(set(data) - {option.name for option in fields(cls) if option.init})
+        if unknown:
+            raise ValueError(f"Unknown profilelens keys: {', '.join(unknown)}")
+        return cls(**data)
+
+
+@dataclass
 class GPUMonitorConfig:
     """
     GPU hardware monitoring configuration.
@@ -474,6 +522,7 @@ class ProfilerConfig:
         torch_profiler: PyTorch profiler settings (default enabled)
         system_profiler: System profiler settings (default disabled)
         tracelens: TraceLens trace analysis settings (default disabled)
+        profilelens: Optional hardware-counter analysis (default disabled)
         gpu_monitor: GPU hardware monitoring settings (default enabled)
     """
 
@@ -481,6 +530,7 @@ class ProfilerConfig:
     system_profiler: SystemProfilerConfig = field(default_factory=SystemProfilerConfig)
     tracelens: TraceLensConfig = field(default_factory=TraceLensConfig)
     gpu_monitor: GPUMonitorConfig = field(default_factory=GPUMonitorConfig)
+    profilelens: ProfileLensConfig = field(default_factory=ProfileLensConfig)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -488,6 +538,7 @@ class ProfilerConfig:
             "torch_profiler": self.torch_profiler.to_dict(),
             "system_profiler": self.system_profiler.to_dict(),
             "tracelens": self.tracelens.to_dict(),
+            "profilelens": self.profilelens.to_dict(),
             "gpu_monitor": self.gpu_monitor.to_dict(),
         }
 
@@ -497,6 +548,7 @@ class ProfilerConfig:
         torch_cfg = data.get("torch_profiler", {})
         sys_cfg = data.get("system_profiler", {})
         tracelens_cfg = data.get("tracelens", {})
+        profilelens_cfg = data.get("profilelens", {})
         gpu_monitor_cfg = data.get("gpu_monitor", {})
         return cls(
             torch_profiler=TorchProfilerConfig.from_dict(torch_cfg)
@@ -508,6 +560,9 @@ class ProfilerConfig:
             tracelens=TraceLensConfig.from_dict(tracelens_cfg)
             if tracelens_cfg
             else TraceLensConfig(),
+            profilelens=ProfileLensConfig.from_dict(profilelens_cfg)
+            if profilelens_cfg
+            else ProfileLensConfig(),
             gpu_monitor=GPUMonitorConfig.from_dict(gpu_monitor_cfg)
             if gpu_monitor_cfg
             else GPUMonitorConfig(),
@@ -952,6 +1007,11 @@ class BenchmarkConfig:
     # Persist inference server across local or Docker benchmark runs (opt-in).
     server_lifecycle: Optional[ServerLifecycleConfig] = None
 
+    # Run a custom client against the server Magpie starts.
+    client_command: str | None = None
+    # Run a Python program that manages its own engine and profiling window.
+    workload_command: str | list[str] | tuple[str, ...] | None = None
+
     def __post_init__(self):
         """Validate and set defaults."""
         self.agentx = AgentXConfig.from_value(self.agentx)
@@ -982,6 +1042,28 @@ class BenchmarkConfig:
                 f"run_mode='local', got run_mode='{self.run_mode}'."
             )
 
+        if self.workload_command is not None:
+            self._check_workload_command()
+
+        if self.client_command is not None:
+            if not isinstance(self.client_command, str) or not self.client_command.strip():
+                raise ValueError("client_command must be a nonempty shell command")
+            if self.is_agentx or self.framework not in {"vllm", "sglang", "atom"}:
+                raise ValueError(
+                    "client_command is the load of a fixed benchmark on a server Magpie starts "
+                    "(framework 'vllm', 'sglang' or 'atom'); it cannot be combined with AgentX"
+                )
+            if self.effective_benchmark_base_url().strip():
+                raise ValueError("client_command runs against the server Magpie starts; BENCHMARK_BASE_URL is unsupported")
+            missing = [key for key in ("CONC", "ISL", "OSL") if str(self.envs.get(key, "")).strip() == ""]
+            if missing:
+                raise ValueError(
+                    "client_command needs envs " + ", ".join(missing) + ": the concurrency and the input and "
+                    "output tokens per request of your client. Magpie places the profile window from them "
+                    "and passes them to the command"
+                )
+            self.envs.setdefault("RANDOM_RANGE_RATIO", 1)
+
         # AgentX keeps a default concurrency even when callers provide another
         # environment value such as MODEL_PATH. InferenceX supplies all other
         # deployment-specific values from the selected recipe arm.
@@ -1003,7 +1085,7 @@ class BenchmarkConfig:
                     ", ".join(sorted(ignored_keys)),
                 )
             self.envs.setdefault("CONC", 32)
-        elif not self.envs:
+        elif not self.envs and self.workload_command is None:
             self.envs = {
                 "TP": 1,
                 "CONC": 32,
@@ -1022,10 +1104,43 @@ class BenchmarkConfig:
                     profiler_data[name] = section
             self.profiler = ProfilerConfig.from_dict(profiler_data)
 
+        if self.profiler.profilelens.enabled:
+            # An AgentX replay may contain multiple independent profiling windows.
+            if self.is_agentx:
+                raise ValueError(
+                    "The ProfileLens kernel report supports the fixed inference benchmark only, not an "
+                    "AgentX replay. To run AgentX, remove profiler.profilelens (or set its enabled to "
+                    "false): the replay, its torch profiler windows and TraceLens work as before. For a "
+                    "kernel report, run the fixed benchmark of the model (a configuration without an "
+                    "agentx section) with profiler.profilelens.enabled: true."
+                )
+            if self.run_mode != "local" or self.framework not in {"vllm", "sglang"}:
+                raise ValueError(
+                    "ProfileLens requires run_mode='local' and framework 'vllm' or 'sglang'"
+                )
+            if self.server_lifecycle:
+                raise ValueError(
+                    "Each profiling pass starts a fresh server. "
+                    "server_lifecycle reuse is unsupported"
+                )
+            if self.effective_benchmark_base_url():
+                raise ValueError(
+                    "Magpie must start a local server for each pass. "
+                    "BENCHMARK_BASE_URL is unsupported"
+                )
+            self.profiler.torch_profiler.enabled = True
+            names = {str(name).upper() for name in self.envs}
+            if {"ISL", "OSL"} <= names and "RANDOM_RANGE_RATIO" not in names and self.workload_command is None:
+                # Preserve fixed input and output lengths across both passes.
+                self.envs["RANDOM_RANGE_RATIO"] = 1
+
         # Convert gap_analysis dict to GapAnalysisConfig if needed
         if isinstance(self.gap_analysis, dict):
             self.gap_analysis = GapAnalysisConfig.from_dict(self.gap_analysis)
-        
+
+        if self.workload_command is not None:
+            self._check_workload_command_needs()
+
         # Convert gpu_selection dict to GpuSelectionConfig if needed
         if isinstance(self.gpu_selection, dict):
             self.gpu_selection = GpuSelectionConfig.from_dict(self.gpu_selection)
@@ -1099,6 +1214,58 @@ class BenchmarkConfig:
                     "so the profiled server terminates with the benchmark."
                 )
 
+    def _check_workload_command(self) -> None:
+        """Reject server settings when the workload starts its own engine."""
+        from .workload_command import words
+
+        words(self.workload_command)
+        if not str(self.model or "").strip():
+            raise ValueError("workload_command needs benchmark.model to identify the model in the report")
+        for option, configured in (
+            ("benchmark_script", self.benchmark_script),
+            ("client_command", self.client_command is not None),
+            ("agentx", self.is_agentx),
+            ("server_lifecycle", self.server_lifecycle),
+        ):
+            if configured:
+                raise ValueError(
+                    f"workload_command cannot be combined with {option}. "
+                    f"The program starts its own engine. Remove {option} to run it."
+                )
+        if self.effective_benchmark_base_url().strip():
+            where = "envs" if any(str(key).upper() == "BENCHMARK_BASE_URL" for key in self.envs) else (
+                "the environment Magpie is started in")
+            raise ValueError(
+                f"workload_command cannot be combined with BENCHMARK_BASE_URL (set in {where}). "
+                "Remove BENCHMARK_BASE_URL to run the program with its own engine."
+            )
+
+    def _check_workload_command_needs(self) -> None:
+        """Check profiler requirements after resolving profiler and gap settings."""
+        settings = self.profiler.profilelens
+        if not settings.enabled:
+            raise ValueError("workload_command requires profiler.profilelens.enabled: true")
+        if not settings.original_trace_hooks:
+            raise ValueError(
+                "workload_command needs profiler.profilelens.original_trace_hooks to identify "
+                "the trace files the program exports"
+            )
+        for name, enabled in (("gap_analysis", self.gap_analysis.enabled),
+                              ("profiler.system_profiler", self.profiler.system_profiler.enabled)):
+            if enabled:
+                raise ValueError(
+                    f"workload_command cannot be combined with {name}.enabled. "
+                    "This analysis requires a benchmark driven by Magpie."
+                )
+
+    def effective_benchmark_base_url(self) -> str:
+        """An explicit BENCHMARK_BASE_URL overrides the inherited value, even when empty."""
+        value = os.environ.get("BENCHMARK_BASE_URL", "")
+        for key, configured in self.envs.items():
+            if str(key).upper() == "BENCHMARK_BASE_URL":
+                value = str(configured)
+        return value
+
     def get_env_vars(self) -> Dict[str, str]:
         """
         Get environment variables for InferenceX.
@@ -1119,7 +1286,25 @@ class BenchmarkConfig:
         if self.runner_type:
             env["RUNNER_TYPE"] = self.runner_type
 
+        if self.client_command:
+            # The benchmark script substitutes this command for the InferenceX client.
+            env["MAGPIE_CLIENT_COMMAND"] = self.client_command
+            env["MAGPIE_CLIENT_CWD"] = os.getcwd()
+            env["MAGPIE_MODEL"] = self.served_model_name
+
         return env
+
+    @property
+    def served_model_name(self) -> str:
+        """Return the configured server alias or the original model name."""
+        for key in ("EXTRA_VLLM_ARGS", "EXTRA_SGLANG_ARGS", "EXTRA_ATOM_ARGS"):
+            parts = str(self.envs.get(key) or "").split()
+            for index, part in enumerate(parts):
+                if part == "--served-model-name" and index + 1 < len(parts):
+                    return parts[index + 1]
+                if part.startswith("--served-model-name="):
+                    return part.split("=", 1)[1]
+        return str(self.model)
 
     def get_benchmark_script_name(self) -> str:
         """
@@ -1191,6 +1376,10 @@ class BenchmarkConfig:
             "benchmark_script": self.benchmark_script,
             "gpu_selection": self.gpu_selection.to_dict(),
         }
+        if self.client_command is not None:
+            d["client_command"] = self.client_command
+        if self.workload_command is not None:
+            d["workload_command"] = self.workload_command
         if self.ray_config is not None:
             d["ray_config"] = self.ray_config.to_dict()
         if self.server_lifecycle is not None:
@@ -1258,8 +1447,10 @@ class BenchmarkConfig:
             hf_cache_path=data.get("hf_cache_path"),
             runner_type=data.get("runner_type"),
             benchmark_script=data.get("benchmark_script"),
+            client_command=data.get("client_command"),
             agentx=agentx,
             gpu_selection=GpuSelectionConfig.from_dict(data.get("gpu_selection") or {}),
             ray_config=ray_config,
             server_lifecycle=server_lifecycle,
+            workload_command=data.get("workload_command"),
         )

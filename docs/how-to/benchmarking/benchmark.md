@@ -212,6 +212,7 @@ See the following pages for related concepts, configuration, and reference mater
 - [Automatic GPU selection in Magpie's benchmark mode](automatic-gpu.md): how Magpie picks idle GPUs before launching and how to override or disable selection
 - [Persistent server reuse](persistent-server-reuse.md): keep a local process or
   Docker server container alive across runs to avoid model reload overhead
-- [Profiling options in Magpie's benchmark mode](profiling-options.md): configure torch profiler, TraceLens, and gap analysis
+- [Profiling options](profiling-options.md) for Torch traces, TraceLens, ProfileLens, and gap analysis
+- [Kernel report with ProfileLens](profilelens.md) for vLLM and SGLang workloads
 - [Analyze and compare kernels with Magpie](../analyze-compare.md): kernel evaluation modes independent of benchmark mode
 - [Run Magpie on a Ray cluster](../ray.md): optional remote benchmark scheduling

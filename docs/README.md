@@ -33,6 +33,7 @@ python -m sphinx -T -b html docs docs/_build/html
 | `reference/api-reference.md` | API Reference | CLI commands and options, configuration schema, and MCP tools. |
 | `how-to/analyze-compare.md` | How-to | Analyze vs compare kernel modes. |
 | `how-to/benchmarking/benchmark.md` | How-to | vLLM/SGLang/Atom benchmarking, TraceLens, gap analysis. |
+| [Kernel report with ProfileLens](how-to/benchmarking/profilelens.md) | How-to | Profile a vLLM or SGLang benchmark, custom client, or Python workload. |
 | `how-to/ray.md` | How-to | Remote execution on a Ray cluster. |
 | `how-to/mcp-and-skills.md` | How-to | MCP server and agent skill installation. |
 | `how-to/kernel-source-finder.md` | How-to | Locating kernel sources from traces. |
