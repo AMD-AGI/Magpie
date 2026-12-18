@@ -1089,10 +1089,12 @@ def run_benchmark(args, config: Dict[str, Any]) -> int:
     # AgentX preserves the InferenceX workload while Magpie owns serving for
     # the packaged client layout; old checkouts retain their launcher path.
     if getattr(args, "agentx", False):
-        benchmark_cfg["agentx"] = {
-            "enabled": True,
-            "mode": getattr(args, "agentx_mode", "canonical"),
-        }
+        agentx_cfg = benchmark_cfg.get("agentx")
+        agentx_cfg = dict(agentx_cfg) if isinstance(agentx_cfg, dict) else {}
+        agentx_cfg["enabled"] = True
+        if getattr(args, "agentx_mode", None):
+            agentx_cfg["mode"] = args.agentx_mode
+        benchmark_cfg["agentx"] = agentx_cfg
     
     # Get benchmark settings from framework config
     bench_settings = config.get("benchmark", {})
@@ -1334,8 +1336,8 @@ def create_parser() -> argparse.ArgumentParser:
     benchmark_parser.add_argument(
         "--agentx-mode",
         choices=["canonical", "fast"],
-        default="canonical",
-        help="AgentX run: canonical (publishable) or fast (validation only)",
+        default=None,
+        help="AgentX run: canonical (publishable, the default) or fast (validation only)",
     )
     benchmark_parser.add_argument(
         "--run-mode", type=str, default=None,
