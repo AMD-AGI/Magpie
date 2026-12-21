@@ -104,7 +104,6 @@ def test_run_local_happy_path(monkeypatch, tmp_path):
     monkeypatch.setattr(
         mode, "_get_benchmark_script", lambda runner: "benchmarks/run.sh"
     )
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
 
     def execute(_cmd, _env, workspace):
         (workspace / "inferencex_result.json").write_text("{}")
@@ -132,7 +131,6 @@ def test_run_eval_only_succeeds_without_throughput(monkeypatch, tmp_path):
     monkeypatch.setattr(
         mode, "_get_benchmark_script", lambda runner: "benchmarks/run.sh"
     )
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
 
     def execute(_cmd, _env, workspace):
         (workspace / "accuracy_report.json").write_text(
@@ -169,7 +167,6 @@ def test_run_eval_only_rejects_error_report_with_partial_tasks(monkeypatch, tmp_
     monkeypatch.setattr(
         mode, "_get_benchmark_script", lambda runner: "benchmarks/run.sh"
     )
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
 
     def execute(_cmd, _env, workspace):
         (workspace / "accuracy_report.json").write_text(
@@ -358,7 +355,6 @@ def test_run_tracelens_preprocess_failure(monkeypatch, tmp_path):
 def test_run_missing_result_collects_stderr_and_server_errors(monkeypatch, tmp_path):
     mode = BenchmarkMode(make_config(tmp_path), output_dir=str(tmp_path / "results"))
     prepare_run_mode(monkeypatch, mode)
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
 
     def execute(_cmd, _env, workspace):
         (workspace / "server.log").write_text("ready\nRuntimeError: server crashed\n")
@@ -383,7 +379,6 @@ def test_run_inference_trace_gap_monitor_and_restore(monkeypatch, tmp_path):
     )
     mode = BenchmarkMode(config, output_dir=str(tmp_path / "results"))
     prepare_run_mode(monkeypatch, mode)
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
 
     class Pipeline:
         def __init__(self, config):
@@ -956,7 +951,7 @@ def test_reuse_existing_server_client_and_cleanup(monkeypatch, tmp_path):
     monkeypatch.setattr(mode, "_reuse_meta_mismatch", lambda stored, desired: None)
     _, pid_file, meta_file = mode._reuse_server_paths(9000)
     pid_file.write_text("123")
-    mode._reuse_write_meta(meta_file, {"server_pid": 123})
+    mode._reuse_write_meta(meta_file, {"server_pid": 123, "process_owner": "b9153af149d141b189487745bdf6dd86"})
     monkeypatch.setattr(
         mode, "_build_local_command", lambda **kwargs: ([kwargs["phase"]], {})
     )
@@ -967,18 +962,53 @@ def test_reuse_existing_server_client_and_cleanup(monkeypatch, tmp_path):
     )
     terminated = []
     monkeypatch.setattr(
-        mode, "_reuse_terminate_persistent_server", lambda pid: terminated.append(pid)
+        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner)
     )
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
     result, stdout, stderr = mode._execute_local_benchmark_with_reuse(
         workspace, "mi300x"
     )
     assert result.success is True
     assert "Using existing" in stdout
     assert "client err" in stderr
-    assert terminated == [123]
+    assert terminated == ["b9153af149d141b189487745bdf6dd86"]
     assert not pid_file.exists()
     assert not meta_file.exists()
+
+
+def test_local_reuse_refuses_a_second_invocation_on_the_same_port(tmp_path):
+    import fcntl
+
+    mode = lifecycle_mode(tmp_path)
+    _, pid_file, _ = mode._reuse_server_paths(9000)
+    with pid_file.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result, _, _ = mode._execute_local_benchmark_with_reuse(tmp_path, "mi300x")
+
+    assert not result.success
+    assert "Another Magpie invocation" in result.errors[0]
+
+
+def test_local_server_start_failure_cleans_only_its_launch(monkeypatch, tmp_path):
+    mode = lifecycle_mode(tmp_path)
+    monkeypatch.setattr(mode, "_get_benchmark_script", lambda runner: "vllm_mi300x.sh")
+    monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: False)
+    monkeypatch.setattr(mode, "_build_local_command", lambda **kwargs: (["launcher"], {}))
+    seen = []
+
+    def fail(cmd, *, env, **kwargs):
+        seen.append(env[benchmarker.OWNER_ENV])
+        return subprocess.CompletedProcess(cmd, 1, "", "failed")
+
+    stopped = []
+    monkeypatch.setattr(benchmarker.subprocess, "run", fail)
+    monkeypatch.setattr(benchmarker, "stop_owned_processes", stopped.append)
+
+    result, _, _ = mode._execute_local_benchmark_with_reuse(tmp_path, "mi300x")
+
+    assert not result.success
+    assert len(seen) == 1 and stopped == seen
+    _, pid_file, meta_file = mode._reuse_server_paths(9000)
+    assert not pid_file.exists() and not meta_file.exists()
 
 
 def test_reuse_existing_server_mismatch_and_non_builtin(monkeypatch, tmp_path):
@@ -1034,7 +1064,9 @@ def test_reuse_spawns_server_then_runs_client(monkeypatch, tmp_path):
     assert "Spawned persistent server PID 321" in stdout
     _, pid_file, meta_file = mode._reuse_server_paths(9000)
     assert pid_file.read_text().strip() == "321"
-    assert mode._reuse_read_meta(meta_file)["server_pid"] == 321
+    metadata = mode._reuse_read_meta(meta_file)
+    assert metadata["server_pid"] == 321
+    assert metadata["process_owner"]
 
 
 def test_docker_reuse_spawns_server_then_runs_client(monkeypatch, tmp_path):
@@ -1382,10 +1414,10 @@ def test_reuse_state_and_visible_device_helpers(monkeypatch, tmp_path):
     local_meta_file.write_text("{}")
     cleaned = []
     monkeypatch.setattr(
-        local, "_cleanup_server_processes", lambda framework: cleaned.append(framework)
+        benchmarker, "stop_owned_processes", lambda *a, **kw: cleaned.append(a)
     )
     local._reuse_clear_stale_artifacts(pid_file, local_meta_file, 9001)
-    assert cleaned == ["vllm"]
+    assert not cleaned
 
 
 def test_docker_process_helpers(monkeypatch, tmp_path):
@@ -1465,11 +1497,10 @@ def test_clear_stale_artifacts(monkeypatch, tmp_path):
     meta_file.write_text("{}")
     terminated = []
     monkeypatch.setattr(
-        mode, "_reuse_terminate_persistent_server", lambda pid: terminated.append(pid)
+        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner)
     )
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
     mode._reuse_clear_stale_artifacts(pid_file, meta_file, 9000)
-    assert terminated == [123]
+    assert not terminated  # A legacy PID file cannot authorize a signal.
     assert not pid_file.exists() and not meta_file.exists()
 
 
@@ -1675,10 +1706,10 @@ def test_cleanup_local_and_docker(monkeypatch, tmp_path):
     local = BenchmarkMode(make_config(tmp_path))
     cleaned = []
     monkeypatch.setattr(
-        local, "_cleanup_server_processes", lambda framework: cleaned.append(framework)
+        benchmarker, "stop_owned_processes", lambda *a, **kw: cleaned.append(a)
     )
     local.cleanup()
-    assert cleaned == ["vllm"]
+    assert not cleaned
     docker = BenchmarkMode(
         make_config(tmp_path, run_mode="docker", docker_image="image")
     )

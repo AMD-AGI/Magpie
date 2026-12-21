@@ -102,9 +102,10 @@ def test_managed_dispatch_requires_client_gate_and_current_launch_evidence(
     for name in (
         "_prepare_benchmark_scripts",
         "_execute_local_benchmark",
-        "_cleanup_server_processes",
     ):
         monkeypatch.setattr(mode, name, unexpected)
+
+    monkeypatch.setattr(benchmarker, "stop_owned_processes", unexpected)
 
     def execute(config, workspace, runner, **kwargs):
         assert runner == "mi355x"

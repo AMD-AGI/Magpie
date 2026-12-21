@@ -317,7 +317,6 @@ def test_benchmark_result_requires_this_runs_launch_evidence(
     monkeypatch.setattr(benchmarker, "ensure_agentx_dependencies", lambda path: None)
     monkeypatch.setattr(mode, "_apply_gpu_selection", lambda: None)
     monkeypatch.setattr(mode, "_prepare_benchmark_scripts", lambda: None)
-    monkeypatch.setattr(mode, "_cleanup_server_processes", lambda framework: None)
 
     def execute(_cmd, env, workspace):
         assert env["AGENTX_LAUNCH_OVERRIDES_FILE"] == str(
