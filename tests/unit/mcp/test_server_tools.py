@@ -763,6 +763,8 @@ def test_tool_safety_metadata_is_exposed_to_clients():
         name for name, tool in tools.items() if tool.annotations.readOnlyHint
     } == read_only
     assert tools["configure_gpu"].annotations.destructiveHint
+    for name in ("ray_task_status", "ray_task_result", "ray_task_list"):
+        assert tools[name].annotations.destructiveHint is True
     assert tools["benchmark"].annotations.openWorldHint
     assert "stop inference processes" in tools["benchmark"].description
     assert "worker nodes" in tools["benchmark_batch"].description

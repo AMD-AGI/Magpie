@@ -1968,7 +1968,9 @@ def _get_ray_executor(
     return _ray_executor_instance
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def ray_task_status(
     task_id: str,
     ray_cluster_address: str = "",
@@ -1977,8 +1979,8 @@ def ray_task_status(
     """
     Check the status of a Ray-dispatched benchmark/analysis task.
 
-    Connects to Ray and may initialize or replace the server's shared Ray
-    connection.
+    Connects to Ray and may replace the server's shared Ray connection.
+    Replacing the connection clears the server's local Ray task tracking.
 
     Args:
         task_id: Magpie task ID returned by the benchmark tool
@@ -2009,7 +2011,9 @@ def ray_task_status(
 # =============================================================================
 # Tool 15: ray_task_result
 # =============================================================================
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def ray_task_result(
     task_id: str,
     ray_cluster_address: str = "",
@@ -2018,8 +2022,8 @@ def ray_task_result(
     """
     Retrieve the result of a completed Ray task.
 
-    Connects to Ray and may initialize or replace the server's shared Ray
-    connection.
+    Connects to Ray and may replace the server's shared Ray connection.
+    Replacing the connection clears the server's local Ray task tracking.
 
     Only works after the task has reached SUCCEEDED status.
 
@@ -2099,7 +2103,9 @@ def ray_task_cancel(
 # =============================================================================
 # Tool 17: ray_task_list
 # =============================================================================
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def ray_task_list(
     ray_cluster_address: str = "",
     ray_shared_storage_path: str = "",
@@ -2107,8 +2113,8 @@ def ray_task_list(
     """
     List all tracked Ray tasks in this session with their status.
 
-    Connects to Ray and may initialize or replace the server's shared Ray
-    connection.
+    Connects to Ray and may replace the server's shared Ray connection.
+    Replacing the connection clears the server's local Ray task tracking.
 
     Args:
         ray_cluster_address: Ray cluster address
