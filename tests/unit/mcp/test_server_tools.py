@@ -1,6 +1,6 @@
 import asyncio
-import asyncio
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -33,13 +33,17 @@ def test_hardware_spec_single_all_and_error(monkeypatch):
     info = SimpleNamespace(to_dict=lambda: {"name": "gpu"})
 
     class Controller:
-        def __init__(self, device_id=0):
+        def __init__(self, device_id=0, *, write_compute_cache=True):
+            assert not write_compute_cache
             self.device_id = device_id
 
         def get_hardware_info(self):
             return info
 
     class Multi:
+        def __init__(self, *, write_compute_cache=True):
+            assert not write_compute_cache
+
         def get_all_hardware_info(self):
             return {0: info, 1: info}
 
@@ -54,6 +58,35 @@ def test_hardware_spec_single_all_and_error(monkeypatch):
         lambda self: (_ for _ in ()).throw(RuntimeError("offline")),
     )
     assert decoded(server.hardware_spec())["error"] == "offline"
+
+
+@pytest.mark.parametrize("include_all", [False, True])
+def test_hardware_spec_does_not_write_amd_cache(tmp_path, monkeypatch, include_all):
+    from Magpie.utils import gpu
+
+    cache_dir = tmp_path / ".magpie"
+    monkeypatch.setattr(gpu, "_MAGPIE_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(gpu, "_COMPUTE_SPEC_CACHE_FILE", cache_dir / "gpu_compute_specs.json")
+    monkeypatch.setattr(gpu, "_rocminfo_specs", None)
+    monkeypatch.setattr(gpu, "detect_gpu", lambda: (gpu.GPUVendor.AMD, "gfx942"))
+    monkeypatch.setattr(gpu, "get_gpu_count", lambda: 2)
+    monkeypatch.setattr("Magpie.utils.get_gpu_count", lambda: 2)
+    monkeypatch.setattr(
+        gpu,
+        "_parse_rocminfo_gpu_agents",
+        lambda output: [gpu.GPUComputeSpec(compute_units=304) for _ in range(2)],
+    )
+    monkeypatch.setattr(
+        gpu.subprocess, "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout=""),
+    )
+
+    result = decoded(server.hardware_spec(include_all=include_all))
+
+    assert result["gpu_count"] == 2
+    hardware = result["gpus"].values() if include_all else [result["gpu"]]
+    assert all(info["compute_spec"]["compute_units"] == 304 for info in hardware)
+    assert not cache_dir.exists()
 
 
 def test_format_analysis_dict_and_object():

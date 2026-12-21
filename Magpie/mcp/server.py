@@ -204,7 +204,8 @@ def hardware_spec(
     """
     Get GPU hardware specifications.
 
-    Reads hardware information without changing GPU settings.
+    Reads hardware information without changing GPU settings or writing the AMD
+    compute-spec cache.
 
     Args:
         device_id: GPU device ID to query (default: 0)
@@ -217,14 +218,14 @@ def hardware_spec(
 
     try:
         if include_all:
-            multi_controller = MultiGPUController()
+            multi_controller = MultiGPUController(write_compute_cache=False)
             all_info = multi_controller.get_all_hardware_info()
             result = {
                 "gpu_count": len(all_info),
                 "gpus": {str(d): info.to_dict() for d, info in all_info.items()},
             }
         else:
-            controller = GPUController(device_id=device_id)
+            controller = GPUController(device_id=device_id, write_compute_cache=False)
             info = controller.get_hardware_info()
             result = {"gpu_count": get_gpu_count(), "gpu": info.to_dict()}
         return json.dumps(result, indent=2)

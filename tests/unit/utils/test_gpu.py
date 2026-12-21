@@ -94,7 +94,7 @@ def controller(vendor, monkeypatch, device_id=0):
 def test_gpu_controller_hardware_info_amd(monkeypatch):
     ctrl = controller(GPUVendor.AMD, monkeypatch)
     monkeypatch.setattr(
-        gpu, "get_amd_compute_specs", lambda: [GPUComputeSpec(marketing_name="MI300X")]
+        gpu, "get_amd_compute_specs", lambda **kwargs: [GPUComputeSpec(marketing_name="MI300X")]
     )
     outputs = {
         "--showpower": "Average Power (W): 150.0",
@@ -346,7 +346,7 @@ def test_gpu_process_memory_helpers_command_failures(monkeypatch, helper):
 
 
 class FakeController:
-    def __init__(self, device_id):
+    def __init__(self, device_id, *, write_compute_cache=True):
         self.device_id = device_id
 
     def get_hardware_info(self):
