@@ -1,4 +1,5 @@
 import asyncio
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -710,3 +711,26 @@ def test_benchmark_batch_parallel_sequential_empty_and_item_errors(monkeypatch):
     )
     assert sequential["submitted"] == 1
     assert sequential["failed"] == 1
+
+
+def test_tool_safety_metadata_is_exposed_to_clients():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+    read_only = {
+        "hardware_spec",
+        "discover_kernels",
+        "suggest_optimizations",
+        "create_kernel_config",
+        "list_benchmark_images",
+        "list_benchmark_results",
+        "get_benchmark_result",
+    }
+
+    assert all(tool.annotations is not None for tool in tools.values())
+    assert {
+        name for name, tool in tools.items() if tool.annotations.readOnlyHint
+    } == read_only
+    assert tools["configure_gpu"].annotations.destructiveHint
+    assert tools["benchmark"].annotations.openWorldHint
+    assert "stop inference processes" in tools["benchmark"].description
+    assert "worker nodes" in tools["benchmark_batch"].description
+    assert "Confirm" in server.mcp._mcp_server.instructions

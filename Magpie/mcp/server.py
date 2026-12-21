@@ -49,6 +49,7 @@ from typing import List, Dict, Any, TYPE_CHECKING, Optional, Tuple
 from ..modes.benchmark.config import DEFAULT_SHARED_STORAGE_PATH
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -57,6 +58,13 @@ from .discovery import discover_project_kernels
 # Initialize MCP server
 mcp = FastMCP(
     "magpie",
+    instructions=(
+        "Read each tool's description and annotations before calling it. Confirm "
+        "workload execution and its applicable effects with the user, including "
+        "file writes, installs, clones, downloads, image builds, process "
+        "termination, or GPU setting changes. Ray benchmarks execute locally on "
+        "the worker nodes. A tool marked read-only only inspects local data."
+    ),
     host=os.getenv("MAGPIE_HOST", "0.0.0.0"),
     port=int(os.getenv("MAGPIE_PORT", "8000")),
 )
@@ -188,13 +196,15 @@ def _get_perf_settings_from_yaml() -> Dict[str, Any]:
 # =============================================================================
 # Tool 1: hardware_spec
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def hardware_spec(
     device_id: int = 0,
     include_all: bool = False,
 ) -> str:
     """
     Get GPU hardware specifications.
+
+    Reads hardware information without changing GPU settings.
 
     Args:
         device_id: GPU device ID to query (default: 0)
@@ -225,7 +235,9 @@ def hardware_spec(
 # =============================================================================
 # Tool 2: analyze
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def analyze(
     kernel_path: str,
     testcase_command: str,
@@ -246,6 +258,9 @@ def analyze(
 ) -> str:
     """
     Analyze a GPU kernel for correctness and performance.
+
+    May compile source, execute the supplied testcase, run profilers, and write
+    build and report files on the host or in a container.
 
     Args:
         kernel_path: Path to kernel source file (.hip, .cu, .py)
@@ -563,7 +578,9 @@ def _format_performance_result(result) -> dict:
 # =============================================================================
 # Tool 3: compare
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def compare(
     kernel_paths: List[str],
     testcase_commands: List[str],
@@ -583,6 +600,9 @@ def compare(
 ) -> str:
     """
     Compare multiple GPU kernels for performance and correctness.
+
+    May compile each candidate, execute its supplied testcase, run profilers,
+    and write build and report files on the host or in a container.
 
     IMPORTANT: testcase_commands is REQUIRED and must have the same length as kernel_paths.
     Each kernel needs its own test command to run.
@@ -769,7 +789,9 @@ def compare(
 # =============================================================================
 # Tool 4: configure_gpu
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def configure_gpu(
     device_ids: Optional[List[int]] = None,
     power_limit_watts: Optional[int] = None,
@@ -779,6 +801,9 @@ def configure_gpu(
 ) -> str:
     """
     Configure GPU hardware settings. Requires root/sudo permissions.
+
+    Changes GPU hardware settings on the server host, including power and
+    clocks. Reset also changes hardware settings.
 
     Args:
         device_ids: GPU device IDs to configure (default: all GPUs)
@@ -851,7 +876,7 @@ def configure_gpu(
 # =============================================================================
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def discover_kernels(
     project_path: str,
     kernel_type: str = "hip",
@@ -860,6 +885,8 @@ def discover_kernels(
 ) -> str:
     """
     Discover analyzable GPU kernels in a project directory.
+
+    Reads the project directory and source files without modifying them.
 
     Scans the project for kernel source files and attempts to find
     corresponding test binaries or executables.
@@ -892,12 +919,14 @@ def discover_kernels(
 # =============================================================================
 # Tool 6: suggest_optimizations
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def suggest_optimizations(
     analysis_result: str,
 ) -> str:
     """
     Analyze performance results and suggest optimizations.
+
+    Processes the supplied JSON in memory without running code or writing files.
 
     Takes the JSON output from analyze() and provides actionable
     optimization suggestions based on the performance metrics.
@@ -1070,7 +1099,7 @@ def suggest_optimizations(
 # =============================================================================
 # Tool 7: create_kernel_config
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def create_kernel_config(
     kernel_id: str,
     kernel_path: str,
@@ -1158,7 +1187,9 @@ def create_kernel_config(
 # =============================================================================
 # Tool 8: benchmark
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 async def benchmark(
     framework: str,
     model: str,
@@ -1204,6 +1235,12 @@ async def benchmark(
 ) -> str:
     """
     Run a framework-level LLM inference benchmark (vLLM, SGLang, or Atom).
+
+    Runs a workload and writes benchmark artifacts. Depending on the
+    configuration, it can install dependencies, clone source, pull or build
+    container images, download model weights, or stop inference processes. Ray
+    dispatch runs benchmarks locally on the worker. A persistent server can keep
+    GPUs occupied after a run.
 
     Launches the inference server using InferenceX scripts, runs a benchmark
     client, and collects throughput/latency metrics. Ordinary serving
@@ -1400,7 +1437,9 @@ async def benchmark(
 # =============================================================================
 # Tool 9: gap_analysis
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+)
 def gap_analysis(
     trace_dir: str,
     start_pct: float = 0.0,
@@ -1414,6 +1453,9 @@ def gap_analysis(
 ) -> str:
     """
     Run gap analysis on existing torch profiler traces to identify GPU kernel bottlenecks.
+
+    Creates an output directory and can write CSV reports and clamped trace
+    files.
 
     Parses Chrome-trace JSON files produced by PyTorch profiler, aggregates
     kernel statistics across ranks, and identifies the top time-consuming
@@ -1516,12 +1558,14 @@ def gap_analysis(
 # =============================================================================
 # Tool 10: list_benchmark_images
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def list_benchmark_images(
     framework: Optional[str] = None,
 ) -> str:
     """
     List available Docker images for benchmarking.
+
+    Reads Magpie's image configuration without pulling or building images.
 
     Shows the framework -> GPU architecture -> Docker image mapping used
     by benchmark mode to auto-select containers.
@@ -1566,13 +1610,15 @@ def list_benchmark_images(
 # =============================================================================
 # Tool 11: list_benchmark_results
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def list_benchmark_results(
     output_dir: str = "./results",
     limit: int = 20,
 ) -> str:
     """
     List previous benchmark runs and their summary results.
+
+    Reads existing benchmark workspaces without modifying their files.
 
     Scans the output directory for benchmark workspaces and returns a
     summary of each run (framework, model, status, throughput, latency).
@@ -1667,7 +1713,7 @@ def list_benchmark_results(
 # =============================================================================
 # Tool 12: get_benchmark_result
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def get_benchmark_result(
     workspace_dir: str,
     include_kernel_summary: bool = True,
@@ -1676,6 +1722,8 @@ def get_benchmark_result(
 ) -> str:
     """
     Read detailed results from a specific benchmark run.
+
+    Reads existing benchmark reports and artifacts without modifying them.
 
     Loads all available data from a benchmark workspace directory
     including the report, config, kernel summary, and TraceLens output file listing.
@@ -1776,7 +1824,9 @@ def get_benchmark_result(
 # =============================================================================
 # Tool 13: compare_benchmark_reports
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def compare_benchmark_reports(
     workspace_dirs: List[str],
     labels: Optional[List[str]] = None,
@@ -1785,6 +1835,9 @@ def compare_benchmark_reports(
 ) -> str:
     """
     Compare TraceLens performance reports from multiple benchmark runs.
+
+    Creates the output directory and runs TraceLens to write comparison reports.
+    TraceLens may install dependencies when needed.
 
     Uses TraceLens_compare_perf_reports_pytorch to generate a side-by-side
     comparison of kernel-level performance across different benchmark runs.
@@ -1914,7 +1967,7 @@ def _get_ray_executor(
     return _ray_executor_instance
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))
 def ray_task_status(
     task_id: str,
     ray_cluster_address: str = "",
@@ -1922,6 +1975,9 @@ def ray_task_status(
 ) -> str:
     """
     Check the status of a Ray-dispatched benchmark/analysis task.
+
+    Connects to Ray and may initialize or replace the server's shared Ray
+    connection.
 
     Args:
         task_id: Magpie task ID returned by the benchmark tool
@@ -1952,7 +2008,7 @@ def ray_task_status(
 # =============================================================================
 # Tool 15: ray_task_result
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))
 def ray_task_result(
     task_id: str,
     ray_cluster_address: str = "",
@@ -1960,6 +2016,9 @@ def ray_task_result(
 ) -> str:
     """
     Retrieve the result of a completed Ray task.
+
+    Connects to Ray and may initialize or replace the server's shared Ray
+    connection.
 
     Only works after the task has reached SUCCEEDED status.
 
@@ -1996,7 +2055,9 @@ def ray_task_result(
 # =============================================================================
 # Tool 16: ray_task_cancel
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 def ray_task_cancel(
     task_id: str,
     ray_cluster_address: str = "",
@@ -2004,6 +2065,8 @@ def ray_task_cancel(
 ) -> str:
     """
     Cancel a running Ray task.
+
+    Connects to Ray and requests cancellation of a running remote workload.
 
     Args:
         task_id: Magpie task ID to cancel
@@ -2035,13 +2098,16 @@ def ray_task_cancel(
 # =============================================================================
 # Tool 17: ray_task_list
 # =============================================================================
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True))
 def ray_task_list(
     ray_cluster_address: str = "",
     ray_shared_storage_path: str = "",
 ) -> str:
     """
     List all tracked Ray tasks in this session with their status.
+
+    Connects to Ray and may initialize or replace the server's shared Ray
+    connection.
 
     Args:
         ray_cluster_address: Ray cluster address
@@ -2072,7 +2138,9 @@ def ray_task_list(
 # =============================================================================
 # Tool 19: benchmark_batch
 # =============================================================================
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+)
 async def benchmark_batch(
     configs: List[Dict[str, Any]],
     ray_cluster_address: str = "",
@@ -2081,6 +2149,10 @@ async def benchmark_batch(
 ) -> str:
     """
     Submit multiple independent benchmarks to a Ray cluster.
+
+    Submits workloads to Ray. The benchmarks execute locally on worker nodes and
+    can write artifacts, install dependencies, download models, and stop
+    inference processes.
 
     When ``parallel`` is False (default), each benchmark runs to completion
     before the next starts (sequential). When ``parallel`` is True, each
