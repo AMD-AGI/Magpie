@@ -26,6 +26,11 @@ from Magpie.modes.benchmark.result import (
 from Magpie.utils.gpu import GPUVendor
 
 
+@pytest.fixture(autouse=True)
+def allow_mock_local_launches(monkeypatch):
+    monkeypatch.setattr(benchmarker, "require_pidfd_cleanup", lambda: None)
+
+
 def make_config(tmp_path, **changes):
     values = {
         "framework": "vllm",
@@ -890,7 +895,7 @@ def test_local_mi355x_sglang_reuse_rejects_host_aiter_changes(monkeypatch, tmp_p
     workspace.mkdir()
     script = "sglang_mi355x.sh"
     monkeypatch.setattr(mode, "_get_benchmark_script", lambda _: f"benchmarks/{script}")
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
     monkeypatch.setattr(mode, "_reuse_wait_health", lambda *args: True)
     started = []
     clients = []
@@ -962,7 +967,7 @@ def test_reuse_existing_server_client_and_cleanup(monkeypatch, tmp_path):
     )
     terminated = []
     monkeypatch.setattr(
-        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner)
+        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner) or True
     )
     result, stdout, stderr = mode._execute_local_benchmark_with_reuse(
         workspace, "mi300x"
@@ -988,7 +993,8 @@ def test_local_reuse_refuses_a_second_invocation_on_the_same_port(tmp_path):
     assert "Another Magpie invocation" in result.errors[0]
 
 
-def test_local_server_start_failure_cleans_only_its_launch(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cleanup_ok", [True, False])
+def test_local_server_start_failure_cleans_only_its_launch(monkeypatch, tmp_path, cleanup_ok):
     mode = lifecycle_mode(tmp_path)
     monkeypatch.setattr(mode, "_get_benchmark_script", lambda runner: "vllm_mi300x.sh")
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: False)
@@ -1001,14 +1007,54 @@ def test_local_server_start_failure_cleans_only_its_launch(monkeypatch, tmp_path
 
     stopped = []
     monkeypatch.setattr(benchmarker.subprocess, "run", fail)
-    monkeypatch.setattr(benchmarker, "stop_owned_processes", stopped.append)
+    monkeypatch.setattr(benchmarker, "stop_owned_processes", lambda owner: stopped.append(owner) or cleanup_ok)
 
     result, _, _ = mode._execute_local_benchmark_with_reuse(tmp_path, "mi300x")
 
     assert not result.success
     assert len(seen) == 1 and stopped == seen
     _, pid_file, meta_file = mode._reuse_server_paths(9000)
-    assert not pid_file.exists() and not meta_file.exists()
+    assert not pid_file.exists()
+    assert meta_file.exists() is not cleanup_ok
+    if not cleanup_ok:
+        assert mode._reuse_read_meta(meta_file)["process_owner"] == seen[0]
+        assert any("cleanup failed" in message for message in result.errors)
+
+
+@pytest.mark.parametrize("reason", ["unsupported", "stale", "final"])
+def test_local_reuse_keeps_ownership_when_cleanup_cannot_finish(monkeypatch, tmp_path, reason):
+    owner = "b9153af149d141b189487745bdf6dd86"
+    mode = lifecycle_mode(tmp_path, cleanup=True)
+    _, pid_file, meta_file = mode._reuse_server_paths(9000)
+    pid_file.write_text("123")
+    mode._reuse_write_meta(meta_file, {"server_pid": 123, "process_owner": owner})
+    monkeypatch.setattr(mode, "_get_benchmark_script", lambda runner: "vllm_mi300x.sh")
+    monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: reason == "final")
+    monkeypatch.setattr(mode, "_reuse_meta_mismatch", lambda stored, desired: None)
+    monkeypatch.setattr(benchmarker, "stop_owned_processes", lambda *a, **kw: False)
+
+    def no_pidfd():
+        raise OSError("pidfd unavailable")
+
+    def client_only(**kwargs):
+        assert reason == "final" and kwargs["phase"] == "client"
+        return ["client"], {}
+
+    if reason == "unsupported":
+        monkeypatch.setattr(benchmarker, "require_pidfd_cleanup", no_pidfd)
+    monkeypatch.setattr(mode, "_build_local_command", client_only)
+    monkeypatch.setattr(
+        mode, "_execute_local_benchmark",
+        lambda *a, **kw: (successful_result(), "", ""),
+    )
+
+    result, _, _ = mode._execute_local_benchmark_with_reuse(tmp_path, "mi300x")
+
+    assert not result.success
+    expected_error = "pidfd unavailable" if reason == "unsupported" else "cleanup failed"
+    assert expected_error in result.errors[0]
+    assert pid_file.read_text() == "123"
+    assert mode._reuse_read_meta(meta_file)["process_owner"] == owner
 
 
 def test_reuse_existing_server_mismatch_and_non_builtin(monkeypatch, tmp_path):
@@ -1040,7 +1086,7 @@ def test_reuse_spawns_server_then_runs_client(monkeypatch, tmp_path):
         mode, "_get_benchmark_script", lambda runner: "benchmarks/vllm_mi300x.sh"
     )
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: False)
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
 
     def build(**kwargs):
         if kwargs["phase"] == "server":
@@ -1078,7 +1124,7 @@ def test_docker_reuse_spawns_server_then_runs_client(monkeypatch, tmp_path):
         mode, "_get_benchmark_script", lambda runner: "benchmarks/vllm_mi300x.sh"
     )
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: False)
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
     monkeypatch.setattr(mode, "_reuse_wait_docker_health", lambda *args: True)
 
     phases = []
@@ -1233,7 +1279,7 @@ def test_docker_reuse_reports_container_launch_failures(
         mode, "_get_benchmark_script", lambda _runner: "benchmarks/vllm_mi300x.sh"
     )
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda _port: False)
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
     monkeypatch.setattr(mode, "_build_docker_command", lambda **kwargs: ["docker"])
 
     if behavior == "timeout":
@@ -1277,7 +1323,7 @@ def test_docker_reuse_cleans_up_when_handle_cannot_be_written(monkeypatch, tmp_p
         mode, "_get_benchmark_script", lambda _runner: "benchmarks/vllm_mi300x.sh"
     )
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda _port: False)
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
     monkeypatch.setattr(mode, "_build_docker_command", lambda **kwargs: ["docker"])
     monkeypatch.setattr(
         benchmarker.subprocess,
@@ -1314,7 +1360,7 @@ def test_docker_reuse_cleans_up_when_metadata_cannot_be_written(monkeypatch, tmp
         mode, "_get_benchmark_script", lambda _runner: "benchmarks/vllm_mi300x.sh"
     )
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda _port: False)
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
     monkeypatch.setattr(mode, "_build_docker_command", lambda **kwargs: ["docker"])
     monkeypatch.setattr(
         benchmarker.subprocess,
@@ -1348,7 +1394,7 @@ def test_docker_reuse_cleans_up_when_server_never_becomes_healthy(
         mode, "_get_benchmark_script", lambda _runner: "benchmarks/vllm_mi300x.sh"
     )
     monkeypatch.setattr(mode, "_reuse_http_healthy", lambda _port: False)
-    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: None)
+    monkeypatch.setattr(mode, "_reuse_clear_stale_artifacts", lambda *args: True)
     monkeypatch.setattr(mode, "_build_docker_command", lambda **kwargs: ["docker"])
     monkeypatch.setattr(
         benchmarker.subprocess,
@@ -1497,7 +1543,7 @@ def test_clear_stale_artifacts(monkeypatch, tmp_path):
     meta_file.write_text("{}")
     terminated = []
     monkeypatch.setattr(
-        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner)
+        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner) or True
     )
     mode._reuse_clear_stale_artifacts(pid_file, meta_file, 9000)
     assert not terminated  # A legacy PID file cannot authorize a signal.

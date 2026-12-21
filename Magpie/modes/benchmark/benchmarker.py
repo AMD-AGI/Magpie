@@ -50,7 +50,7 @@ from .inferencex import (
     inferencex_provenance,
     is_modern_inferencex,
 )
-from .local_processes import OWNER_ENV, stop_owned_processes
+from .local_processes import OWNER_ENV, require_pidfd_cleanup, stop_owned_processes
 from .result import BenchmarkResult, LatencyMetrics, ResultParser, ThroughputMetrics
 from .tracelens import TraceLensAnalyzer
 from .tracelens_inference import (
@@ -1563,7 +1563,13 @@ class BenchmarkMode:
                 f"[reuse] Using existing HTTP server on 127.0.0.1:{port}\n"
             )
         else:
-            self._reuse_clear_stale_artifacts(pid_file, meta_file, port)
+            try:
+                require_pidfd_cleanup()
+                if not self._reuse_clear_stale_artifacts(pid_file, meta_file, port):
+                    raise OSError(f"Previous local server cleanup failed. State retained at {meta_file}.")
+            except OSError as exc:
+                result.errors.append(f"Cannot start local persistent server: {exc}")
+                return result, "", ""
 
             spawn_pid_path = workspace / "reuse_server_spawn.pid"
             server_timeout = float(lc.server_ready_timeout_s) + 180.0
@@ -1679,9 +1685,14 @@ class BenchmarkMode:
                 stdout_parts.append(f"[reuse] Spawned persistent server PID {server_pid_txt}\n")
             finally:
                 if not server_started:
-                    stop_owned_processes(owner)
-                    self._reuse_unlink_state(pid_file, meta_file)
+                    if stop_owned_processes(owner):
+                        self._reuse_unlink_state(pid_file, meta_file)
+                    else:
+                        result.errors.append(
+                            f"Local server startup cleanup failed. State retained at {meta_file}."
+                        )
 
+        client_res = result
         try:
             client_cmd, client_env = self._build_local_command(
                 workspace=workspace,
@@ -1696,8 +1707,13 @@ class BenchmarkMode:
             )
         finally:
             if lc.cleanup:
-                self._reuse_stop_local_server(stored_meta, pid_file)
-                self._reuse_unlink_state(pid_file, meta_file)
+                if self._reuse_stop_local_server(stored_meta, pid_file):
+                    self._reuse_unlink_state(pid_file, meta_file)
+                else:
+                    client_res.success = False
+                    message = f"Local server cleanup failed. State retained at {meta_file}."
+                    client_res.errors.append(message)
+                    logger.error(message)
         if cli_out:
             stdout_parts.append(cli_out)
         if cli_err:
@@ -2269,31 +2285,34 @@ class BenchmarkMode:
         pid_file: Path,
         meta_file: Path,
         port: int,
-    ) -> None:
+    ) -> bool:
         if self.config.run_mode == "docker":
             stored = self._reuse_read_meta(meta_file)
             container_ref = self._reuse_docker_container_ref(stored, pid_file)
             if container_ref:
                 self._docker_remove_container(container_ref)
             self._reuse_unlink_state(pid_file, meta_file)
-            return
+            return True
 
-        self._reuse_stop_local_server(self._reuse_read_meta(meta_file), pid_file)
+        if not self._reuse_stop_local_server(self._reuse_read_meta(meta_file), pid_file):
+            return False
         self._reuse_unlink_state(pid_file, meta_file)
+        return True
 
     @staticmethod
     def _reuse_stop_local_server(
         stored_meta: Optional[Dict[str, Any]], pid_file: Path
-    ) -> None:
+    ) -> bool:
         owner = (stored_meta or {}).get("process_owner")
         if owner:
-            stop_owned_processes(owner, graceful=True)
+            return stop_owned_processes(owner, graceful=True)
         elif pid_file.exists():
             logger.warning(
                 "Skipping local server cleanup for unverified PID file %s. "
                 "Verify the server identity and stop it manually if needed.",
                 pid_file,
             )
+        return True
 
     @staticmethod
     def _reuse_unlink_state(*paths: Path) -> None:
@@ -2431,6 +2450,14 @@ class BenchmarkMode:
             else self.config.timeout_seconds
         )
 
+        linux_cleanup = Path("/proc").is_dir()
+        if linux_cleanup:
+            try:
+                require_pidfd_cleanup()
+            except OSError as exc:
+                result.errors.append(f"Cannot start local benchmark: {exc}")
+                return result, stdout, stderr
+
         owner = uuid.uuid4().hex
         env = {**env, OWNER_ENV: owner}
         try:
@@ -2491,7 +2518,9 @@ class BenchmarkMode:
             logger.exception(f"Benchmark execution failed: {e}")
 
         finally:
-            stop_owned_processes(owner)
+            if linux_cleanup and not stop_owned_processes(owner):
+                result.success = False
+                result.errors.append(f"Local benchmark cleanup failed for launch {owner}.")
 
         return result, stdout, stderr
 

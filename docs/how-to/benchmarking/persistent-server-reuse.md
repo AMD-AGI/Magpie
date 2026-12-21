@@ -33,8 +33,10 @@ output structure, see [Benchmark frameworks with Magpie](benchmark.md).
   cleanup. Verify and stop such a service manually before restarting it with
   this version.
 - On an unsuccessful startup, Magpie cleans up processes launched during that
-  attempt and removes the startup state. A subsequent local run can also clean
-  up an unhealthy server with recorded ownership.
+  attempt and removes the startup state once cleanup is verified. A subsequent local run can also clean
+  up an unhealthy server with recorded ownership. Magpie keeps ownership state
+  and reports an error when cleanup cannot be verified. A new local persistent
+  server requires working Linux pidfd support.
 - Compatibility gate: reuse checks JSON metadata versus `MODEL`, `TP`,
   `EXTRA_VLLM_ARGS`, `EXTRA_SGLANG_ARGS`, `MAX_MODEL_LEN`, InferenceX resolved
   path, framework, and `PORT`. Docker mode additionally checks the image. Set
