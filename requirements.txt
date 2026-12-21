@@ -4,7 +4,7 @@ PyYAML>=6.0
 numpy>=1.24.0
 
 # MCP (Model Context Protocol) Server used by make/Ray installs
-mcp>=1.0.0
+mcp>=1.9.4,<2
 
 # GPU/CUDA support (uncomment based on your setup)
 # torch>=2.0.0

@@ -330,7 +330,9 @@ def _spec_from_cache_dict(d: dict) -> GPUComputeSpec:
 _rocminfo_specs: Optional[List[GPUComputeSpec]] = None
 
 
-def get_amd_compute_specs(force_refresh: bool = False) -> List[GPUComputeSpec]:
+def get_amd_compute_specs(
+    force_refresh: bool = False, *, write_cache: bool = True
+) -> List[GPUComputeSpec]:
     """Get compute specs for all AMD GPUs, using a two-level cache.
 
     Level 1: in-memory (process lifetime).
@@ -338,6 +340,7 @@ def get_amd_compute_specs(force_refresh: bool = False) -> List[GPUComputeSpec]:
 
     Args:
         force_refresh: bypass caches and re-parse rocminfo.
+        write_cache: save freshly collected specs to the disk cache.
     """
     global _rocminfo_specs
 
@@ -369,7 +372,8 @@ def get_amd_compute_specs(force_refresh: bool = False) -> List[GPUComputeSpec]:
             specs = _parse_rocminfo_gpu_agents(result.stdout)
             if specs:
                 _rocminfo_specs = specs
-                _save_compute_spec_cache(specs)
+                if write_cache:
+                    _save_compute_spec_cache(specs)
                 return specs
     except FileNotFoundError:
         logger.debug("rocminfo not found")
@@ -384,8 +388,9 @@ def get_amd_compute_specs(force_refresh: bool = False) -> List[GPUComputeSpec]:
 class GPUController:
     """GPU hardware controller for AMD and NVIDIA GPUs."""
 
-    def __init__(self, device_id: int = 0):
+    def __init__(self, device_id: int = 0, *, write_compute_cache: bool = True):
         self.device_id = device_id
+        self.write_compute_cache = write_compute_cache
         self.vendor, self.arch = detect_gpu()
 
     def get_hardware_info(self) -> GPUHardwareInfo:
@@ -403,7 +408,7 @@ class GPUController:
         )
 
         # Populate static compute specs (cached)
-        specs = get_amd_compute_specs()
+        specs = get_amd_compute_specs(write_cache=self.write_compute_cache)
         if self.device_id < len(specs):
             spec = specs[self.device_id]
             info.compute_spec = spec
@@ -1186,13 +1191,16 @@ class MultiGPUConfig:
 class MultiGPUController:
     """Controller for managing multiple GPUs."""
 
-    def __init__(self, device_ids: Optional[List[int]] = None):
+    def __init__(
+        self, device_ids: Optional[List[int]] = None, *, write_compute_cache: bool = True
+    ):
         """
         Initialize multi-GPU controller.
 
         Args:
             device_ids: List of GPU device IDs to manage.
                        If None, manages all available GPUs.
+            write_compute_cache: Allow hardware queries to save AMD compute specs.
         """
         self.gpu_count = get_gpu_count()
 
@@ -1205,7 +1213,9 @@ class MultiGPUController:
         # Create controllers for each GPU
         self.controllers: Dict[int, GPUController] = {}
         for device_id in self.device_ids:
-            self.controllers[device_id] = GPUController(device_id=device_id)
+            self.controllers[device_id] = GPUController(
+                device_id=device_id, write_compute_cache=write_compute_cache
+            )
 
     def get_all_hardware_info(
         self, parallel: bool = True

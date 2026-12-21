@@ -34,7 +34,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = [
-    "mcp>=1.0.0,<2",
+    "mcp>=1.9.4,<2",
 ]
 # IntelliKit components are pinned but optional because Accordo builds native
 # ROCm/HIP code and should not be required for a plain Magpie install.
@@ -49,7 +49,7 @@ intellikit = [
     "accordo @ git+https://github.com/AMDResearch/intellikit.git@2f61453a779980b00504ea3b772ff4a1a1c3f4ad#subdirectory=accordo",
 ]
 all = [
-    "mcp>=1.0.0,<2",
+    "mcp>=1.9.4,<2",
 ]
 dev = [
     "pytest>=7.0.0",
