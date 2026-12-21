@@ -29,9 +29,9 @@ output structure, see [Benchmark frameworks with Magpie](benchmark.md).
 - `server_lifecycle.cleanup`: With `cleanup: true`, Magpie stops the local
   processes marked by the recorded launch or removes the recorded Docker container.
   With `cleanup: false`, it leaves the service running and potentially holding
-  GPUs. An older local PID file without an ownership marker cannot authorize
-  cleanup. Verify and stop such a service manually before restarting it with
-  this version.
+  GPUs. If a local PID or metadata file has no ownership marker, Magpie
+  preserves the state and reports that cleanup could not be verified. Confirm
+  the old server has stopped before removing its state files and retrying.
 - On an unsuccessful startup, Magpie cleans up processes launched during that
   attempt and removes the startup state once cleanup is verified. A subsequent local run can also clean
   up an unhealthy server with recorded ownership. Magpie keeps ownership state

@@ -1021,15 +1021,18 @@ def test_local_server_start_failure_cleans_only_its_launch(monkeypatch, tmp_path
         assert any("cleanup failed" in message for message in result.errors)
 
 
-@pytest.mark.parametrize("reason", ["unsupported", "stale", "final"])
+@pytest.mark.parametrize("reason", ["unsupported", "stale", "final", "legacy-stale", "legacy-final"])
 def test_local_reuse_keeps_ownership_when_cleanup_cannot_finish(monkeypatch, tmp_path, reason):
     owner = "b9153af149d141b189487745bdf6dd86"
     mode = lifecycle_mode(tmp_path, cleanup=True)
     _, pid_file, meta_file = mode._reuse_server_paths(9000)
     pid_file.write_text("123")
-    mode._reuse_write_meta(meta_file, {"server_pid": 123, "process_owner": owner})
+    metadata = {"server_pid": 123}
+    if not reason.startswith("legacy"):
+        metadata["process_owner"] = owner
+    mode._reuse_write_meta(meta_file, metadata)
     monkeypatch.setattr(mode, "_get_benchmark_script", lambda runner: "vllm_mi300x.sh")
-    monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: reason == "final")
+    monkeypatch.setattr(mode, "_reuse_http_healthy", lambda port: reason.endswith("final"))
     monkeypatch.setattr(mode, "_reuse_meta_mismatch", lambda stored, desired: None)
     monkeypatch.setattr(benchmarker, "stop_owned_processes", lambda *a, **kw: False)
 
@@ -1037,7 +1040,7 @@ def test_local_reuse_keeps_ownership_when_cleanup_cannot_finish(monkeypatch, tmp
         raise OSError("pidfd unavailable")
 
     def client_only(**kwargs):
-        assert reason == "final" and kwargs["phase"] == "client"
+        assert reason.endswith("final") and kwargs["phase"] == "client"
         return ["client"], {}
 
     if reason == "unsupported":
@@ -1054,7 +1057,7 @@ def test_local_reuse_keeps_ownership_when_cleanup_cannot_finish(monkeypatch, tmp
     expected_error = "pidfd unavailable" if reason == "unsupported" else "cleanup failed"
     assert expected_error in result.errors[0]
     assert pid_file.read_text() == "123"
-    assert mode._reuse_read_meta(meta_file)["process_owner"] == owner
+    assert mode._reuse_read_meta(meta_file) == metadata
 
 
 def test_reuse_existing_server_mismatch_and_non_builtin(monkeypatch, tmp_path):
@@ -1536,18 +1539,29 @@ def test_execute_local_benchmark_paths(monkeypatch, tmp_path, behavior):
         assert result.errors
 
 
-def test_clear_stale_artifacts(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "legacy_pid,metadata",
+    [(None, None), ("123", None), ("123", "{}"), (None, "{invalid json")],
+)
+def test_clear_stale_local_artifacts_without_owner(
+    monkeypatch, tmp_path, legacy_pid, metadata
+):
     mode = lifecycle_mode(tmp_path)
     _, pid_file, meta_file = mode._reuse_server_paths(9000)
-    pid_file.write_text("123 extra")
-    meta_file.write_text("{}")
-    terminated = []
-    monkeypatch.setattr(
-        benchmarker, "stop_owned_processes", lambda owner, **kwargs: terminated.append(owner) or True
+    if legacy_pid is not None:
+        pid_file.write_text(legacy_pid)
+    if metadata is not None:
+        meta_file.write_text(metadata)
+
+    def unexpected_signal(*args, **kwargs):
+        pytest.fail("Unverified local state cannot authorize a signal")
+
+    monkeypatch.setattr(benchmarker, "stop_owned_processes", unexpected_signal)
+    assert mode._reuse_clear_stale_artifacts(pid_file, meta_file, 9000) is (
+        legacy_pid is None and metadata is None
     )
-    mode._reuse_clear_stale_artifacts(pid_file, meta_file, 9000)
-    assert not terminated  # A legacy PID file cannot authorize a signal.
-    assert not pid_file.exists() and not meta_file.exists()
+    assert (pid_file.read_text() if pid_file.exists() else None) == legacy_pid
+    assert (meta_file.read_text() if meta_file.exists() else None) == metadata
 
 
 def test_postprocessing_helpers_success_and_errors(monkeypatch, tmp_path):

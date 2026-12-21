@@ -1707,7 +1707,7 @@ class BenchmarkMode:
             )
         finally:
             if lc.cleanup:
-                if self._reuse_stop_local_server(stored_meta, pid_file):
+                if self._reuse_stop_local_server(stored_meta, pid_file, meta_file):
                     self._reuse_unlink_state(pid_file, meta_file)
                 else:
                     client_res.success = False
@@ -2294,24 +2294,26 @@ class BenchmarkMode:
             self._reuse_unlink_state(pid_file, meta_file)
             return True
 
-        if not self._reuse_stop_local_server(self._reuse_read_meta(meta_file), pid_file):
+        stored_meta = self._reuse_read_meta(meta_file)
+        if not self._reuse_stop_local_server(stored_meta, pid_file, meta_file):
             return False
         self._reuse_unlink_state(pid_file, meta_file)
         return True
 
     @staticmethod
     def _reuse_stop_local_server(
-        stored_meta: Optional[Dict[str, Any]], pid_file: Path
+        stored_meta: Optional[Dict[str, Any]], pid_file: Path, meta_file: Path
     ) -> bool:
         owner = (stored_meta or {}).get("process_owner")
         if owner:
             return stop_owned_processes(owner, graceful=True)
-        elif pid_file.exists():
+        if pid_file.exists() or meta_file.exists():
             logger.warning(
-                "Skipping local server cleanup for unverified PID file %s. "
-                "Verify the server identity and stop it manually if needed.",
-                pid_file,
+                "Local server state in %s has no ownership marker. "
+                "Verify the previous server has stopped before removing the state.",
+                pid_file.parent,
             )
+            return False
         return True
 
     @staticmethod
