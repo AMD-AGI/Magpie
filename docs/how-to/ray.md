@@ -135,7 +135,7 @@ Full `RayConfig` fields are documented in `Magpie/modes/benchmark/config.py`. Fo
 
 `_run_benchmark` (`Magpie/remote/tasks.py`):
 
-1. Sets `run_mode` from `ray` to `local` so the worker runs `BenchmarkMode` on that node (Docker or local subprocess), not another Ray hop.
+1. Sets `run_mode` from `ray` to `local` so the worker runs the benchmark as a local subprocess on that node.
 2. Fills default `inferencex_path` / `hf_cache_path` from `shared_storage_path` when omitted.
 3. Sets `output_dir` to `{results_dir}/{task_id}` (defaults under shared storage).
 

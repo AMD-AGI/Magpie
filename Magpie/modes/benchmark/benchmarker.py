@@ -15,7 +15,6 @@ import os
 import secrets
 import shlex
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
@@ -51,6 +50,7 @@ from .inferencex import (
     inferencex_provenance,
     is_modern_inferencex,
 )
+from .local_processes import OWNER_ENV, require_pidfd_cleanup, stop_owned_processes
 from .result import BenchmarkResult, LatencyMetrics, ResultParser, ThroughputMetrics
 from .tracelens import TraceLensAnalyzer
 from .tracelens_inference import (
@@ -518,8 +518,6 @@ class BenchmarkMode:
                     )
             finally:
                 self._remove_workspace_symlink(symlink)
-                if not self.config.is_server_lifecycle:
-                    self._cleanup_server_processes(self.config.framework)
         else:
             docker_image = self._select_image()
             if self.config.is_server_lifecycle:
@@ -1482,6 +1480,25 @@ class BenchmarkMode:
         workspace: Path,
         runner_type: str,
     ) -> Tuple[BenchmarkResult, str, str]:
+        import fcntl
+
+        port = self._reuse_benchmark_port()
+        _, pid_file, _ = self._reuse_server_paths(port)
+        # Keep the lock file in place so concurrent invocations lock the same inode.
+        with pid_file.with_suffix(".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result = BenchmarkResult()
+                result.errors.append(
+                    f"Another Magpie invocation is using the local server on port {port}."
+                )
+                return result, "", ""
+            return self._execute_locked_local_reuse(workspace, runner_type, port)
+
+    def _execute_locked_local_reuse(
+        self, workspace: Path, runner_type: str, port: int
+    ) -> Tuple[BenchmarkResult, str, str]:
         """
         Launch or reuse one shared server, run only the benchmark client locally.
 
@@ -1513,14 +1530,12 @@ class BenchmarkMode:
             )
             return result, "", ""
 
-        port = self._reuse_benchmark_port()
-
         pid_dir, pid_file, meta_file = self._reuse_server_paths(port)
         desired = self._desired_reuse_server_meta(port, script_name=script_name)
 
+        stored_meta = self._reuse_read_meta(meta_file)
         using_existing_server = self._reuse_http_healthy(port)
         if using_existing_server:
-            stored_meta = self._reuse_read_meta(meta_file)
             if not lc.force_reuse:
                 mismatch = self._reuse_meta_mismatch(stored_meta, desired)
                 if mismatch:
@@ -1548,7 +1563,13 @@ class BenchmarkMode:
                 f"[reuse] Using existing HTTP server on 127.0.0.1:{port}\n"
             )
         else:
-            self._reuse_clear_stale_artifacts(pid_file, meta_file, port)
+            try:
+                require_pidfd_cleanup()
+                if not self._reuse_clear_stale_artifacts(pid_file, meta_file, port):
+                    raise OSError(f"Previous local server cleanup failed. State retained at {meta_file}.")
+            except OSError as exc:
+                result.errors.append(f"Cannot start local persistent server: {exc}")
+                return result, "", ""
 
             spawn_pid_path = workspace / "reuse_server_spawn.pid"
             server_timeout = float(lc.server_ready_timeout_s) + 180.0
@@ -1561,119 +1582,138 @@ class BenchmarkMode:
             if "sglang_use_aiter" in desired:
                 server_env["SGLANG_USE_AITER"] = desired["sglang_use_aiter"]
 
-            logger.info(
-                "server_lifecycle: starting shared server phase (timeout %.0fs)",
-                server_timeout,
-            )
+            owner = uuid.uuid4().hex
+            server_env[OWNER_ENV] = owner
+            server_started = False
+            if not self._reuse_write_meta(meta_file, {**desired, "process_owner": owner}):
+                result.errors.append("Could not save local server ownership metadata.")
+                return result, "", ""
             try:
-                proc = subprocess.run(
-                    server_cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=server_timeout,
-                    env=server_env,
+                logger.info(
+                    "server_lifecycle: starting shared server phase (timeout %.0fs)",
+                    server_timeout,
                 )
-            except subprocess.TimeoutExpired as exc:
-                result.success = False
-                msg = (
-                    f"Shared server launcher timed out after {server_timeout:.0f}s "
-                    "(see workspace server.log)."
-                )
-                result.errors.append(msg)
-                sout = getattr(exc, "stdout", "") or ""
-                serr = getattr(exc, "stderr", "") or ""
-                return result, sout, serr
-
-            if proc.stdout:
-                stdout_parts.append(proc.stdout)
-            if proc.stderr:
-                stderr_parts.append(proc.stderr)
-
-            if proc.returncode != 0:
-                result.success = False
-                joined_err = "".join(stderr_parts[-1:]) if stderr_parts else (proc.stderr or "")
-                tail = joined_err[-500:] if joined_err else ""
-                result.errors.append(
-                    f"server_lifecycle server phase exited with "
-                    f"{proc.returncode}. stderr tail: {tail}"
-                )
-                return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
-
-            if not spawn_pid_path.exists():
-                result.success = False
-                result.errors.append(
-                    "server_lifecycle: expected MAGPIE_SERVER_PID_FILE missing after "
-                    f"server phase ({spawn_pid_path})."
-                )
-                return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
-
-            try:
-                server_pid_txt = spawn_pid_path.read_text().strip()
-                _ = int(server_pid_txt)
-            except (ValueError, OSError) as exc:
-                result.success = False
-                result.errors.append(
-                    f"server_lifecycle: could not read server PID ({exc})."
-                )
-                return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
-
-            try:
-                pid_file.write_text(server_pid_txt + "\n")
-            except OSError as exc:
-                result.success = False
-                result.errors.append(f"failed to persist pid file ({exc}).")
-                return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
-
-            deadline = time.time() + float(lc.server_ready_timeout_s)
-            if not self._reuse_wait_health(port, deadline):
-                tail = ""
-                srv_log = workspace / "server.log"
                 try:
-                    if srv_log.exists():
-                        tail = srv_log.read_text(errors="replace")[-2000:]
-                except OSError:
+                    proc = subprocess.run(
+                        server_cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=server_timeout,
+                        env=server_env,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    result.success = False
+                    msg = (
+                        f"Shared server launcher timed out after {server_timeout:.0f}s "
+                        "(see workspace server.log)."
+                    )
+                    result.errors.append(msg)
+                    sout = getattr(exc, "stdout", "") or ""
+                    serr = getattr(exc, "stderr", "") or ""
+                    return result, sout, serr
+
+                if proc.stdout:
+                    stdout_parts.append(proc.stdout)
+                if proc.stderr:
+                    stderr_parts.append(proc.stderr)
+
+                if proc.returncode != 0:
+                    result.success = False
+                    joined_err = "".join(stderr_parts[-1:]) if stderr_parts else (proc.stderr or "")
+                    tail = joined_err[-500:] if joined_err else ""
+                    result.errors.append(
+                        f"server_lifecycle server phase exited with "
+                        f"{proc.returncode}. stderr tail: {tail}"
+                    )
+                    return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+
+                if not spawn_pid_path.exists():
+                    result.success = False
+                    result.errors.append(
+                        "server_lifecycle: expected MAGPIE_SERVER_PID_FILE missing after "
+                        f"server phase ({spawn_pid_path})."
+                    )
+                    return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+
+                try:
+                    server_pid_txt = spawn_pid_path.read_text().strip()
+                    _ = int(server_pid_txt)
+                except (ValueError, OSError) as exc:
+                    result.success = False
+                    result.errors.append(
+                        f"server_lifecycle: could not read server PID ({exc})."
+                    )
+                    return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+
+                try:
+                    pid_file.write_text(server_pid_txt + "\n")
+                except OSError as exc:
+                    result.success = False
+                    result.errors.append(f"failed to persist pid file ({exc}).")
+                    return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+
+                deadline = time.time() + float(lc.server_ready_timeout_s)
+                if not self._reuse_wait_health(port, deadline):
                     tail = ""
-                result.success = False
-                result.errors.append(
-                    "Shared server did not become healthy in time "
-                    f"({lc.server_ready_timeout_s}s).\nTail server.log:\n{tail}"
+                    srv_log = workspace / "server.log"
+                    try:
+                        if srv_log.exists():
+                            tail = srv_log.read_text(errors="replace")[-2000:]
+                    except OSError:
+                        tail = ""
+                    result.success = False
+                    result.errors.append(
+                        "Shared server did not become healthy in time "
+                        f"({lc.server_ready_timeout_s}s).\nTail server.log:\n{tail}"
+                    )
+                    return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+
+                merged_meta = {**desired, "server_pid": int(server_pid_txt), "process_owner": owner}
+                merged_meta.setdefault("started_at", time.time())
+                merged_meta["last_used_at"] = time.time()
+                if not self._reuse_write_meta(meta_file, merged_meta):
+                    result.errors.append("Could not save local server ownership metadata.")
+                    return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+                stored_meta = merged_meta
+                server_started = True
+
+                logger.info(
+                    "server_lifecycle: persistent server is healthy (pid=%s, port=%s)",
+                    server_pid_txt,
+                    port,
                 )
-                try:
-                    self._reuse_terminate_persistent_server(int(server_pid_txt))
-                finally:
-                    self._cleanup_server_processes(self.config.framework)
-                    for p in (pid_file, meta_file):
-                        try:
-                            p.unlink()
-                        except FileNotFoundError:
-                            pass
-                        except OSError as exc_u:
-                            logger.warning("reuse failure cleanup unlink %s: %s", p, exc_u)
-                return result, "\n".join(stdout_parts), "\n".join(stderr_parts)
+                stdout_parts.append(f"[reuse] Spawned persistent server PID {server_pid_txt}\n")
+            finally:
+                if not server_started:
+                    if stop_owned_processes(owner):
+                        self._reuse_unlink_state(pid_file, meta_file)
+                    else:
+                        result.errors.append(
+                            f"Local server startup cleanup failed. State retained at {meta_file}."
+                        )
 
-            merged_meta = {"server_pid": int(server_pid_txt), **desired}
-            merged_meta.setdefault("started_at", time.time())
-            merged_meta["last_used_at"] = time.time()
-            self._reuse_write_meta(meta_file, merged_meta)
-
-            logger.info(
-                "server_lifecycle: persistent server is healthy (pid=%s, port=%s)",
-                server_pid_txt,
-                port,
+        client_res = result
+        try:
+            client_cmd, client_env = self._build_local_command(
+                workspace=workspace,
+                runner_type=runner_type,
+                phase="client",
             )
-            stdout_parts.append(f"[reuse] Spawned persistent server PID {server_pid_txt}\n")
-
-        client_cmd, client_env = self._build_local_command(
-            workspace=workspace,
-            runner_type=runner_type,
-            phase="client",
-        )
-        client_res, cli_out, cli_err = self._execute_local_benchmark(
-            client_cmd,
-            client_env,
-            workspace,
-            timeout_seconds=self.config.timeout_seconds,
-        )
+            client_res, cli_out, cli_err = self._execute_local_benchmark(
+                client_cmd,
+                client_env,
+                workspace,
+                timeout_seconds=self.config.timeout_seconds,
+            )
+        finally:
+            if lc.cleanup:
+                if self._reuse_stop_local_server(stored_meta, pid_file, meta_file):
+                    self._reuse_unlink_state(pid_file, meta_file)
+                else:
+                    client_res.success = False
+                    message = f"Local server cleanup failed. State retained at {meta_file}."
+                    client_res.errors.append(message)
+                    logger.error(message)
         if cli_out:
             stdout_parts.append(cli_out)
         if cli_err:
@@ -1688,34 +1728,7 @@ class BenchmarkMode:
         except OSError:
             canonical_pid_text = None
 
-        if lc.cleanup:
-            if canonical_pid_text:
-                try:
-                    self._reuse_terminate_persistent_server(int(canonical_pid_text))
-                except (ProcessLookupError, ValueError):
-                    logger.warning(
-                        "cleanup: persisted PID %s not running", canonical_pid_text
-                    )
-            self._cleanup_server_processes(self.config.framework)
-            try:
-                pid_file.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.warning("Could not delete pid_file %s: %s", pid_file, exc)
-            try:
-                meta_file.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.warning("Could not delete meta_file %s: %s", meta_file, exc)
-            logger.info(
-                "server_lifecycle: cleanup finished "
-                "(terminated pid=%s; removed reuse state files under %s)",
-                canonical_pid_text or "none",
-                pid_file.parent,
-            )
-        elif canonical_pid_text:
+        if not lc.cleanup and canonical_pid_text:
             merged = self._reuse_read_meta(meta_file) or {}
             # An explicit force-reuse can attach with a different AITER setting.
             if not (
@@ -2251,53 +2264,57 @@ class BenchmarkMode:
 
     @staticmethod
     def _reuse_write_meta(meta_file: Path, payload: Dict[str, Any]) -> bool:
+        temporary = None
         try:
-            meta_file.write_text(json.dumps(payload, indent=2, sort_keys=True))
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=meta_file.parent, delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(payload, stream, indent=2, sort_keys=True)
+            temporary.replace(meta_file)
             return True
         except OSError as exc:
             logger.warning("Could not persist reuse metadata (%s)", exc)
             return False
+        finally:
+            if temporary is not None:
+                BenchmarkMode._reuse_unlink_state(temporary)
 
     def _reuse_clear_stale_artifacts(
         self,
         pid_file: Path,
         meta_file: Path,
         port: int,
-    ) -> None:
+    ) -> bool:
         if self.config.run_mode == "docker":
             stored = self._reuse_read_meta(meta_file)
             container_ref = self._reuse_docker_container_ref(stored, pid_file)
             if container_ref:
                 self._docker_remove_container(container_ref)
             self._reuse_unlink_state(pid_file, meta_file)
-            return
+            return True
 
-        stale_txt: Optional[str] = None
-        try:
-            if pid_file.exists():
-                stale_txt = pid_file.read_text().strip()
-        except OSError:
-            stale_txt = None
+        stored_meta = self._reuse_read_meta(meta_file)
+        if not self._reuse_stop_local_server(stored_meta, pid_file, meta_file):
+            return False
+        self._reuse_unlink_state(pid_file, meta_file)
+        return True
 
-        if stale_txt:
-            try:
-                stale_pid = int(stale_txt.split()[0])
-                self._reuse_terminate_persistent_server(stale_pid)
-            except (ProcessLookupError, ValueError):
-                logger.debug(
-                    "Reuse cleanup: persisted PID unreadable/outdated (%s)",
-                    stale_txt,
-                )
-
-        self._cleanup_server_processes(self.config.framework)
-
-        for path in (pid_file, meta_file):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                logger.warning("reuse cleanup unlink %s failed: %s", path, exc)
+    @staticmethod
+    def _reuse_stop_local_server(
+        stored_meta: Optional[Dict[str, Any]], pid_file: Path, meta_file: Path
+    ) -> bool:
+        owner = (stored_meta or {}).get("process_owner")
+        if owner:
+            return stop_owned_processes(owner, graceful=True)
+        if pid_file.exists() or meta_file.exists():
+            logger.warning(
+                "Local server state in %s has no ownership marker. "
+                "Verify the previous server has stopped before removing the state.",
+                pid_file.parent,
+            )
+            return False
+        return True
 
     @staticmethod
     def _reuse_unlink_state(*paths: Path) -> None:
@@ -2406,33 +2423,6 @@ class BenchmarkMode:
             pass
         return ""
 
-    @staticmethod
-    def _reuse_terminate_persistent_server(root_pid: int) -> None:
-        try:
-            os.killpg(root_pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except (PermissionError, OSError):
-            try:
-                os.kill(root_pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                return
-
-        for _ in range(120):
-            try:
-                os.kill(root_pid, 0)
-                time.sleep(0.25)
-            except ProcessLookupError:
-                return
-
-        try:
-            os.killpg(root_pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                os.kill(root_pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-
     def _execute_local_benchmark(
         self,
         cmd: List[str],
@@ -2462,6 +2452,16 @@ class BenchmarkMode:
             else self.config.timeout_seconds
         )
 
+        linux_cleanup = Path("/proc").is_dir()
+        if linux_cleanup:
+            try:
+                require_pidfd_cleanup()
+            except OSError as exc:
+                result.errors.append(f"Cannot start local benchmark: {exc}")
+                return result, stdout, stderr
+
+        owner = uuid.uuid4().hex
+        env = {**env, OWNER_ENV: owner}
         try:
             if self.config.profiler.profilelens.enabled:
                 from .workload_command import run
@@ -2519,60 +2519,12 @@ class BenchmarkMode:
             result.errors.append(f"Benchmark execution error: {str(e)}")
             logger.exception(f"Benchmark execution failed: {e}")
 
+        finally:
+            if linux_cleanup and not stop_owned_processes(owner):
+                result.success = False
+                result.errors.append(f"Local benchmark cleanup failed for launch {owner}.")
+
         return result, stdout, stderr
-
-    @staticmethod
-    def _cleanup_server_processes(framework: str) -> None:
-        """Kill leftover inference server processes after benchmark completes.
-
-        Targets vllm/sglang/atom server processes and their workers (TP
-        workers, schedulers, etc.) that may survive the shell EXIT trap —
-        e.g. when torch profiler stop hangs or NCCL cleanup stalls.
-        """
-        patterns = {
-            "vllm": [
-                "vllm.entrypoints",
-                "vllm serve",
-                "vllm.v1.executor",
-                "vllm.v1.worker",
-            ],
-            "sglang": [
-                "sglang.launch_server",
-                "sglang.srt.managers",
-                "sglang.srt.server",
-            ],
-            "atom": [
-                "atom.entrypoints",
-                "atom.entrypoints.openai_server",
-            ],
-        }
-
-        targets = patterns.get(framework, [])
-        if not targets:
-            return
-
-        killed = 0
-        for proc_dir in Path("/proc").iterdir():
-            if not proc_dir.name.isdigit():
-                continue
-            pid = int(proc_dir.name)
-            if pid == os.getpid():
-                continue
-            try:
-                cmdline = (proc_dir / "cmdline").read_bytes().decode(
-                    errors="replace"
-                ).replace("\x00", " ")
-                if any(pat in cmdline for pat in targets):
-                    os.kill(pid, signal.SIGKILL)
-                    killed += 1
-            except (ProcessLookupError, PermissionError, FileNotFoundError, OSError):
-                continue
-
-        if killed:
-            logger.info(
-                "cleanup: killed %d leftover %s process(es)", killed, framework
-            )
-            time.sleep(1)
 
     def _find_script_in_benchmarks(self, benchmarks_dir: Path, script_name: str) -> Optional[Path]:
         """
@@ -3166,9 +3118,7 @@ class BenchmarkMode:
 
     def cleanup(self) -> None:
         """Clean up resources."""
-        if self.config.is_local:
-            self._cleanup_server_processes(self.config.framework)
-        elif self._task_id:
+        if not self.config.is_local and self._task_id:
             try:
                 subprocess.run(
                     ["docker", "stop", f"magpie-benchmark-{self._task_id}"],

@@ -1341,7 +1341,8 @@ def create_parser() -> argparse.ArgumentParser:
         "--run-mode", type=str, default=None,
         choices=["docker", "local"],
         help="Execution mode: 'docker' (default) runs inside a container; "
-             "'local' runs directly on the host (useful inside pods/containers)"
+             "'local' runs directly on the host and cleans up processes it launched. "
+             "server_lifecycle.cleanup=false can keep the server running."
     )
     benchmark_parser.add_argument(
         "--docker-image", type=str, help="Override Docker image"

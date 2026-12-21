@@ -22,13 +22,21 @@ output structure, see [Benchmark frameworks with Magpie](benchmark.md).
 
 - `timeout_seconds` applies to the client subprocess (`benchmark_serving.py`)
   only — it does not stop the shared HTTP server afterward.
-- Local mode persists a server process group. Docker mode persists a detached,
-  Magpie-named container and runs each benchmark client in a short-lived
-  container using the same image.
-- `server_lifecycle.cleanup`: Magpie stops the persisted local process group or
-  removes the recorded Docker container only when `cleanup: true`. It also
-  removes the associated state under `~/.cache/magpie/server/` (or
-  `server_lifecycle.pid_dir`).
+- Local mode stores the server PID for diagnostics and an ownership marker in
+  the reuse metadata. The marker is inherited by the server and its workers.
+  Docker mode records a detached Magpie server container and runs each client in
+  a short-lived container using the same image.
+- `server_lifecycle.cleanup`: With `cleanup: true`, Magpie stops the local
+  processes marked by the recorded launch or removes the recorded Docker container.
+  With `cleanup: false`, it leaves the service running and potentially holding
+  GPUs. If a local PID or metadata file has no ownership marker, Magpie
+  preserves the state and reports that cleanup could not be verified. Confirm
+  the old server has stopped before removing its state files and retrying.
+- On an unsuccessful startup, Magpie cleans up processes launched during that
+  attempt and removes the startup state once cleanup is verified. A subsequent local run can also clean
+  up an unhealthy server with recorded ownership. Magpie keeps ownership state
+  and reports an error when cleanup cannot be verified. A new local persistent
+  server requires working Linux pidfd support.
 - Compatibility gate: reuse checks JSON metadata versus `MODEL`, `TP`,
   `EXTRA_VLLM_ARGS`, `EXTRA_SGLANG_ARGS`, `MAX_MODEL_LEN`, InferenceX resolved
   path, framework, and `PORT`. Docker mode additionally checks the image. Set

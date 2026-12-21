@@ -38,6 +38,11 @@ profiling-options
 - **HuggingFace token**: required for gated models. Set `HF_TOKEN` in your environment before running.
 - **InferenceX**: cloned automatically on first run; no manual install needed.
 
+In local mode, including on Ray workers, Magpie cleans up processes it launched
+that retain its per-launch ownership marker. Processes with similar command lines
+are unaffected. This cleanup uses Linux pidfds. A persistent server can stay
+running when `server_lifecycle.cleanup` is false.
+
 ### Commands
 
 The following commands cover the most common benchmark invocations. Examples use `python -m Magpie`; the `magpie` CLI entrypoint is equivalent—see [Install Magpie](../../install/install.md) for details.
