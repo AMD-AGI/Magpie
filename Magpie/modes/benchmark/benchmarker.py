@@ -31,7 +31,13 @@ if TYPE_CHECKING:
     from ...core.task import Task
     from .replay import Replay
 
-from ...utils.gpu import GPUVendor, detect_gpu, find_idle_gpus, get_amd_compute_specs
+from ...utils.gpu import (
+    GPUVendor,
+    detect_gpu,
+    find_idle_gpus,
+    get_amd_compute_specs,
+    smi_to_rocr_gpu_ids,
+)
 from ...utils.gpu_monitor import GPUMonitor
 from .agentx import (
     ensure_agentx_dependencies,
@@ -976,13 +982,15 @@ class BenchmarkMode:
 
         dev_str = ",".join(str(d) for d in chosen)
 
-        # AMD: set ROCR_VISIBLE_DEVICES (shares index space with rocm-smi);
+        # AMD: set ROCR_VISIBLE_DEVICES, converting from rocm-smi/amd-smi indices;
         #      Also set HIP_VISIBLE_DEVICES to 0..N-1 since ROCR re-indexes GPUs
         #      and HIP needs logical indices, not physical ones.
         # NVIDIA: force PCI_BUS_ID order so CUDA_VISIBLE_DEVICES matches nvidia-smi.
         vendor, _ = detect_gpu()
         if vendor == GPUVendor.AMD:
-            self.config.envs["ROCR_VISIBLE_DEVICES"] = dev_str
+            self.config.envs["ROCR_VISIBLE_DEVICES"] = ",".join(
+                str(d) for d in smi_to_rocr_gpu_ids(chosen)
+            )
             # HIP needs logical indices 0..N-1 after ROCR filtering
             hip_indices = ",".join(str(i) for i in range(len(chosen)))
             self.config.envs["HIP_VISIBLE_DEVICES"] = hip_indices

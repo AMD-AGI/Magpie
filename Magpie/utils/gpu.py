@@ -12,6 +12,7 @@ from __future__ import annotations
 import json as _json
 import subprocess
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -837,7 +838,7 @@ def _amd_smi_gpus(*args: str) -> List[dict]:
         if result.returncode != 0:
             return []
         data = _json.loads(result.stdout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return []
     if isinstance(data, dict):
         data = data.get("gpu_data")
@@ -938,6 +939,52 @@ def _amd_gpu_memory_usage() -> Dict[int, Tuple[float, float]]:
     return usage
 
 
+def _rocr_gpu_uuids() -> list[str | None]:
+    """Return the UUID of each GPU visible to ROCr, in ROCr index order."""
+    env = {k: v for k, v in os.environ.items() if k != "ROCR_VISIBLE_DEVICES"}
+    try:
+        result = subprocess.run(
+            ["rocminfo"], capture_output=True, text=True, timeout=30, env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    if result.returncode != 0:
+        return []
+    return [spec.gpu_uuid for spec in _parse_rocminfo_gpu_agents(result.stdout)]
+
+
+def smi_to_rocr_gpu_ids(device_ids: list[int]) -> list[int]:
+    """Convert amd-smi / rocm-smi GPU indices to ROCr device indices.
+
+    The SMI tools number GPUs by PCI address, while ROCr (and so
+    ``ROCR_VISIBLE_DEVICES``) numbers the GPUs it can open by KFD node, and the
+    two orders differ on some hosts. GPUs are matched by the UUID that both
+    ``amd-smi list -e`` and ``rocminfo`` report.
+
+    When a requested GPU cannot be matched, the ids are returned unchanged with
+    a warning.
+    """
+    rocr_uuids = _rocr_gpu_uuids()
+    rocr_ids = {
+        gpu["gpu"]: rocr_uuids.index(gpu["hip_uuid"])
+        for gpu in _amd_smi_gpus("list", "-e")
+        if gpu.get("hip_uuid") and rocr_uuids.count(gpu["hip_uuid"]) == 1
+    }
+    missing = [d for d in device_ids if d not in rocr_ids]
+    if missing:
+        logger.warning(
+            "Could not find GPU(s) %s in rocminfo by the hip_uuid from "
+            "`amd-smi list -e`; using SMI indices %s as ROCr indices. If the "
+            "two orders differ on this host, the benchmark runs on other GPUs "
+            "than the idle ones selected; set ROCR_VISIBLE_DEVICES in envs to "
+            "choose them yourself.",
+            missing, device_ids,
+        )
+        return list(device_ids)
+    return [rocr_ids[d] for d in device_ids]
+
+
 def _nvidia_busy_gpu_ids() -> set:
     """Return set of NVIDIA GPU indices with active compute processes."""
     busy: set = set()
@@ -1018,12 +1065,15 @@ def find_idle_gpus(
     Args:
         count: Number of idle GPUs to return.
         min_free_memory_gb: Reject GPUs with less free VRAM than this.
-        candidates: Optional restricted device id pool. When ``None``,
+        candidates: Optional restricted device id pool, as numbered by
+            rocm-smi / amd-smi / nvidia-smi. When ``None``,
             all GPUs reported by ``get_gpu_count()`` are considered.
 
     Returns:
-        Device ids ordered most-free first, possibly shorter than
-        ``count`` if not enough GPUs are idle.
+        Device ids (SMI numbering, like ``candidates``) ordered most-free
+        first, possibly shorter than ``count`` if not enough GPUs are idle.
+        On AMD, pass them through :func:`smi_to_rocr_gpu_ids` before using
+        them in ``ROCR_VISIBLE_DEVICES``.
 
     Raises:
         RuntimeError: when zero GPUs satisfy the criteria.

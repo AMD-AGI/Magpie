@@ -23,6 +23,7 @@ from Magpie.modes.benchmark.result import (
     LatencyMetrics,
     ThroughputMetrics,
 )
+from Magpie.utils import gpu as gpu_utils
 from Magpie.utils.gpu import GPUVendor
 
 
@@ -507,9 +508,14 @@ def test_gpu_selection_amd_nvidia_and_skips(monkeypatch, tmp_path):
         tmp_path, gpu_selection=GpuSelectionConfig(auto=True, count=2), envs={}
     )
     monkeypatch.setattr(benchmarker, "find_idle_gpus", lambda **kwargs: [2, 4])
+    # SMI order is the reverse of ROCr order on this eight-GPU host.
+    smi = [{"gpu": i, "hip_uuid": f"GPU-{i}"} for i in range(8)]
+    uuids = [f"GPU-{7 - i}" for i in range(8)]
+    monkeypatch.setattr(gpu_utils, "_rocr_gpu_uuids", lambda: uuids)
+    monkeypatch.setattr(gpu_utils, "_amd_smi_gpus", lambda *args: smi)
     monkeypatch.setattr(benchmarker, "detect_gpu", lambda: (GPUVendor.AMD, "gfx942"))
     BenchmarkMode(amd)._apply_gpu_selection()
-    assert amd.envs["ROCR_VISIBLE_DEVICES"] == "2,4"
+    assert amd.envs["ROCR_VISIBLE_DEVICES"] == "5,3"
     assert amd.envs["HIP_VISIBLE_DEVICES"] == "0,1"
 
     nvidia = make_config(

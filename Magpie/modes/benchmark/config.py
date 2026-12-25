@@ -769,7 +769,8 @@ class GpuSelectionConfig:
         min_free_memory_gb: Reject a GPU whose free VRAM is below this
             threshold. Default 8 GB (any almost-empty GPU is acceptable).
         count: Number of GPUs to select. ``None`` means use ``envs.TP``.
-        candidates: Optional whitelist of physical GPU indices to consider.
+        candidates: Optional whitelist of physical GPU indices to consider,
+            as numbered by rocm-smi / amd-smi / nvidia-smi.
     """
     auto: bool = True
     min_free_memory_gb: float = 8.0
