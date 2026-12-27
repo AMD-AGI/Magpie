@@ -536,6 +536,55 @@ def test_agentx_yaml_warns_about_explicit_cli_lengths(
     assert "Ignoring --input-len for AgentX" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("mode_args", "expected_mode"),
+    [([], "fast"), (["--agentx-mode", "canonical"], "canonical")],
+)
+def test_agentx_cli_keeps_the_config_agentx_block(
+    monkeypatch, tmp_path, mode_args, expected_mode
+):
+    configs = []
+
+    class Mode:
+        def __init__(self, config, output_dir):
+            configs.append(config)
+
+        def run(self):
+            return SimpleNamespace(
+                success=True, workspace_dir=str(tmp_path), get_summary=lambda: "done"
+            )
+
+    monkeypatch.setattr("Magpie.modes.benchmark.BenchmarkMode", Mode)
+    config_path = tmp_path / "agentx.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "benchmark": {
+                    "framework": "sglang",
+                    "model": "demo",
+                    "run_mode": "local",
+                    "benchmark_script": "single_node/agentic/demo.sh",
+                    "agentx": {
+                        "mode": "fast",
+                        "recipe": "demo-recipe",
+                        "concurrency": 8,
+                        "selector": {"gpu": "mi355x"},
+                    },
+                }
+            }
+        )
+    )
+    argv = ["benchmark", "-b", str(config_path), "--agentx", *mode_args]
+
+    assert main.run_benchmark(main.create_parser().parse_args(argv), {}) == 0
+    agentx = configs[0].agentx
+    assert agentx.enabled is True
+    assert agentx.mode == expected_mode
+    assert agentx.recipe == "demo-recipe"
+    assert agentx.concurrency == 8
+    assert agentx.selector == {"gpu": "mi355x"}
+
+
 def test_main_dispatch_gpu_info_help_and_modes(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         main,
