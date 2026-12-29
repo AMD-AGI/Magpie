@@ -31,7 +31,7 @@ All `gpu_selection` fields are optional; the block is enabled by default.
 | `auto` | `true` | Set `false` to disable and let the framework see every GPU |
 | `min_free_memory_gb` | `8.0` | Reject GPUs with less free VRAM than this |
 | `count` | `null` | Number of GPUs to pin; `null` → `envs.TP` |
-| `candidates` | `null` | Optional allowlist of physical GPU IDs to consider |
+| `candidates` | `null` | Optional allowlist of physical GPU IDs to consider, as numbered by `rocm-smi`/`amd-smi`/`nvidia-smi` |
 
 ## Manual override
 

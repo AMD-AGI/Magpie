@@ -272,6 +272,78 @@ def test_amd_smi_fallback_without_rocm_smi(monkeypatch):
     assert gpu._amd_gpu_memory_usage() == {}
 
 
+@pytest.mark.parametrize(
+    ("smi_uuids", "rocr_uuids", "smi_ids", "expected", "warns"),
+    [
+        ("abcd", "dcba", [0], [3], False),
+        ("abcd", "dcba", [0, 3, 1], [3, 0, 2], False),
+        ("abcd", "abcd", [2, 0], [2, 0], False),
+        # ROCr can open only two of the four GPUs.
+        ("abcd", "db", [1, 3], [1, 0], False),
+        ("abcd", "db", [1, 2], [1, 2], True),
+        # GPUs without a serial number share one UUID.
+        ("XX", "XX", [1], [1], True),
+        # Neither tool reports a UUID.
+        ("-", "-", [0], [0], True),
+        (None, "ba", [1], [1], True),
+        ("ab", None, [1], [1], True),
+    ],
+)
+def test_smi_to_rocr_gpu_ids(
+    monkeypatch, caplog, smi_uuids, rocr_uuids, smi_ids, expected, warns
+):
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "1")
+
+    def run(cmd, **kwargs):
+        if cmd == ["rocminfo"]:
+            assert "ROCR_VISIBLE_DEVICES" not in kwargs["env"]
+            uuids = rocr_uuids
+            out = "".join(
+                f"*******\nAgent\n*******\n  Uuid: GPU-{u}\n  Device Type: GPU\n"
+                for u in uuids or ""
+            )
+        else:
+            assert cmd == ["amd-smi", "list", "-e", "--json"]
+            uuids = smi_uuids
+            out = json.dumps(
+                [
+                    {"gpu": i} if u == "-" else {"gpu": i, "hip_uuid": f"GPU-{u}"}
+                    for i, u in enumerate(uuids or "")
+                ]
+            )
+        if uuids is None:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(gpu.subprocess, "run", run)
+    with caplog.at_level("WARNING", logger=gpu.logger.name):
+        assert gpu.smi_to_rocr_gpu_ids(smi_ids) == expected
+    assert ("Could not find GPU(s)" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    ("tool", "error"),
+    [
+        ("amd-smi", PermissionError(13, "Permission denied")),
+        ("rocminfo", PermissionError(13, "Permission denied")),
+        ("rocminfo", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
+    ],
+)
+def test_smi_to_rocr_gpu_ids_unusable_tool(monkeypatch, caplog, tool, error):
+    def run(cmd, **kwargs):
+        if cmd[0] == tool:
+            raise error
+        out = '[{"gpu": 0, "hip_uuid": "GPU-a"}]'
+        if cmd[0] == "rocminfo":
+            out = "*******\nAgent\n*******\n  Uuid: GPU-a\n  Device Type: GPU\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(gpu.subprocess, "run", run)
+    with caplog.at_level("WARNING", logger=gpu.logger.name):
+        assert gpu.smi_to_rocr_gpu_ids([0]) == [0]
+    assert "Could not find GPU(s)" in caplog.text
+
+
 def test_find_idle_gpus_paths(monkeypatch):
     monkeypatch.setattr(gpu, "detect_gpu", lambda: (GPUVendor.AMD, "gfx942"))
     monkeypatch.setattr(gpu, "get_gpu_count", lambda: 3)
